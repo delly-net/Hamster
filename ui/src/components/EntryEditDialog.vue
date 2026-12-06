@@ -31,7 +31,11 @@ import AccountSearchSelect from '@/components/AccountSearchSelect.vue'
 import CategorySearchSelect from '@/components/CategorySearchSelect.vue'
 import SummarySearchSelect from '@/components/SummarySearchSelect.vue'
 import TagMultiSelect from '@/components/TagMultiSelect.vue'
-import { MONEY_ACCOUNT_TYPES, useAccountsStore } from '@/stores/accounts'
+import {
+  CONTACT_ACCOUNT_TYPES,
+  MONEY_ACCOUNT_TYPES,
+  useAccountsStore,
+} from '@/stores/accounts'
 import { useCategoriesStore } from '@/stores/categories'
 import { isEntryEditable, useEntriesStore, type Entry } from '@/stores/entries'
 import {
@@ -94,7 +98,7 @@ const meta = computed(() => transactionModeMeta(props.entry.transactionType) ?? 
 /** 中文类型名，用于标题与提示文案。 */
 const modeLabel = computed(() => meta.value.label)
 
-/** 是否在改一笔转账；转账的几处差异（对手方必填、候选收敛到钱账户）都由它分支。 */
+/** 是否在改一笔转账；转账的几处差异（对手方必填、候选收敛到资金/负债账户）都由它分支。 */
 const isTransfer = computed(() => props.entry.transactionType === 'Transfer')
 
 /**
@@ -217,22 +221,50 @@ const primaryAccountOptions = computed(() =>
 )
 
 /**
- * 对手方候选：与主账户同一份币种过滤，类型上**只有转账才收敛到钱账户**。
+ * 对手方候选：与主账户同一份币种过滤，类型**按记账类型分工**——收入/支出只含往来账户，
+ * 转账只含钱账户（资金/负债）。
  *
- * 与主账户的差异是刻意的，且与记账表单逐字一致：收入/支出的对手方**正是**往来账户的落点
- * （「支出 现金 → 老王」的对手方就是老王），把往来账户挡在这里等于砍掉这个用法；
- * 而转账的两端都是钱，往来账户不参与，后端也会 400。
+ * 与记账表单逐字一致：收入/支出的对手方是「钱从谁来 / 花给了谁」，正是往来账户；
+ * 转账是把钱在两处「钱」之间挪动，两端都必须是钱账户。后端同一口径，且会拒绝绕过界面的请求。
  *
  * 转账下 `freeText` 为假，即转入账户必须从候选中选定：转账没有「账套之外」这一说，
  * 按名新建出来的是往来账户，而转账只允许资金与负债账户。
+ *
+ * **候选不含历史非往来对手方**：规则收紧前记下的收支可能挂着资金/负债账户，该账户会被本过滤
+ * 挡在候选外，但输入框仍回填它（见 `initFields`），保存时后端按原主键豁免。界面用
+ * {@link showLegacyCounterpartyHint} 说明这个例外。
  */
-const counterpartyOptions = computed(() =>
-  accountsStore.accounts.filter(
+const counterpartyOptions = computed(() => {
+  const allowedTypes = isTransfer.value ? MONEY_ACCOUNT_TYPES : CONTACT_ACCOUNT_TYPES
+  return accountsStore.accounts.filter(
     (account) =>
-      matchesCurrency(account.currencyCode) &&
-      (!isTransfer.value || MONEY_ACCOUNT_TYPES.includes(account.type)),
-  ),
-)
+      matchesCurrency(account.currencyCode) && allowedTypes.includes(account.type),
+  )
+})
+
+/**
+ * 当前对手方是否是一个**历史数据里的资金/负债账户**，需要在字段下方补一句说明。
+ *
+ * 规则收紧前，收支的对手方可以是任意可见账户；这些账仍允许原样保存（后端按
+ * `preservedCounterpartyAccountId` 豁免类型校验），但该账户已不在候选里。不说明的话，
+ * 用户会以为候选丢了、或当前值已经失效。
+ *
+ * 判据是**主键命中的账户类型 + 币种仍与主账户一致**：输入框里手打的新名字没有主键，不属于历史数据；
+ * 转账的对手方本来就只能是钱账户，无需说明。主账户换到别的币种时这个对手方本来就必须改
+ * （跨币种会被后端拒），此时不能说「保持原样即可保存」。
+ */
+const showLegacyCounterpartyHint = computed(() => {
+  if (isTransfer.value || counterpartyAccountId.value === null) {
+    return false
+  }
+
+  const account = accountsStore.accounts.find((item) => item.id === counterpartyAccountId.value)
+  return (
+    account !== undefined &&
+    MONEY_ACCOUNT_TYPES.includes(account.type) &&
+    matchesCurrency(account.currencyCode)
+  )
+})
 
 /**
  * 分类候选：**只含启用中的分类，已停用的一律不出现在候选里**（本笔当前那一枚也不例外）。
@@ -713,6 +745,11 @@ onMounted(async () => {
               :placeholder="counterpartyPlaceholder"
               :free-text="!isTransfer"
             />
+            <!-- 历史数据的例外：显式说明「看起来不在候选里」的当前值仍然有效，
+                 且改选时会按新规则只提供往来账户 -->
+            <p v-if="showLegacyCounterpartyHint" class="field-hint">
+              当前对手方是历史记账留下的资金/负债账户，保持原样即可保存；改选时只能选往来账户。
+            </p>
             <p v-if="showLedgerHint" class="field-hint">
               当前对手方是系统账本账户（账套之外），保持留空即可。
             </p>

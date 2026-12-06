@@ -36,6 +36,8 @@ public enum AccountType
     /// （见 <see cref="AccountTypeExtensions.IsMoneyAccount"/>）：不能作为转账的端点，
     /// 其明细也不在「账目明细」页呈现。它照常出现在账户管理页，并作为**对手方**
     /// 出现在钱账户那些明细行的对手方列上——「支出 现金 → 老王」的那笔往来正记在它上面。
+    /// 它也是**收入/支出记账时唯一可选的对手方账户类型**（见
+    /// <see cref="AccountTypeExtensions.IsIncomeExpenseCounterparty"/>）。
     /// </remarks>
     Contact = 4,
 }
@@ -120,4 +122,33 @@ public static class AccountTypeExtensions
     /// </para>
     /// </remarks>
     public static bool IsTransferAccount(this AccountType type) => type.IsMoneyAccount();
+
+    /// <summary>
+    /// 该类型是否可作为一笔**收入或支出**的对手方账户。
+    /// </summary>
+    /// <param name="type">账户类型。</param>
+    /// <returns>可作为收支对手方返回 <c>true</c>。</returns>
+    /// <remarks>
+    /// 只有 <see cref="AccountType.Contact"/>（往来账户）返回 <c>true</c>。
+    /// 收入与支出的对手方回答的是「这笔钱从谁那里来 / 花到了谁身上」，记的是**谁欠谁**
+    /// 而不是钱放在哪里——正是往来账户的定义。钱账户（资金/负债）作为对手方，会把一次
+    /// 「账户之间的挪动」记成一笔收支，与转账混同；账本账户是系统内部账户，不接受手工指定。
+    /// <para>
+    /// 与 <see cref="IsTransferAccount"/> 是一对**按记账类型分工**的谓词：转账的对手方必须是钱账户
+    /// （<see cref="IsMoneyAccount"/>），收支的对手方必须是往来账户。两个集合**不重合**——
+    /// 同一种账户不可能既是「钱」又是「谁欠谁」。
+    /// </para>
+    /// <para>
+    /// 「两侧都留空时落该币种系统账本账户」不是本谓词的例外：账本账户是系统配平用的内部对手方，
+    /// 不是用户从候选里选中的账户。改账时**保持既有对手方不变**也不经过本谓词
+    /// （见 <c>TransactionEndpoints.ResolveCounterpartyAsync</c> 的
+    /// <c>preservedCounterpartyAccountId</c>），那是为了兼容规则收紧之前的历史数据。
+    /// </para>
+    /// <para>
+    /// 与 <see cref="IsMoneyAccount"/> 一样，扩展方法**不能被 SqlSugar 翻译**成 SQL，
+    /// 只作用于**已在内存里**的账户对象——端点解析出的账户正是内存对象。
+    /// </para>
+    /// </remarks>
+    public static bool IsIncomeExpenseCounterparty(this AccountType type) =>
+        type == AccountType.Contact;
 }

@@ -61,6 +61,13 @@ public sealed class TransactionEndpoints : IEndpoint
     private static readonly string TRANSFER_ACCOUNT_TYPE_HINT =
         string.Join(" / ", Enum.GetValues<AccountType>().Where(type => type.IsTransferAccount()));
 
+    /// <summary>
+    /// 可作为收入/支出对手方的账户类型文本，用于错误提示。
+    /// 同样由枚举派生：新增账户类型时提示自动跟上，理由同上。
+    /// </summary>
+    private static readonly string INCOME_EXPENSE_COUNTERPARTY_TYPE_HINT =
+        string.Join(" / ", Enum.GetValues<AccountType>().Where(type => type.IsIncomeExpenseCounterparty()));
+
     /// <summary>转账未指定转入账户时的字段错误。</summary>
     private static readonly string[] TRANSFER_COUNTERPARTY_ERROR =
         ["转账必须指定转入账户（counterpartyAccountId），不能像收入/支出那样留空落账本账户"];
@@ -218,7 +225,7 @@ public sealed class TransactionEndpoints : IEndpoint
                 else
                 {
                     var (resolved, counterpartyFailure) = await ResolveCounterpartyAsync(
-                        request.CounterpartyAccountId, request.CounterpartyName, accountSet!, actor!, account.CurrencyCode, accounts, cancellationToken);
+                        request.CounterpartyAccountId, request.CounterpartyName, accountSet!, actor!, account.CurrencyCode, accounts, null, cancellationToken);
 
                     if (counterpartyFailure is not null)
                     {
@@ -278,8 +285,11 @@ public sealed class TransactionEndpoints : IEndpoint
                 "**不支持跨币种转账**，两端币种必须一致（与收支同一口径）。" +
                 "**对手方由调用方指定**（counterpartyAccountId 或 counterpartyName）：" +
                 "两者皆空即「未指定」，此时落回该账套内**该币种**的系统账本账户（Ledger 类型，不存在时自动创建），" +
-                "语义是「款项来自/去往账套之外」；指定了则是一笔**两个真实账户之间的转账**，账本账户完全不参与。" +
-                "counterpartyName 命不中既有可见账户时会**自动创建为个人往来账户**（期初金额 0，故不写期初分录）。" +
+                "语义是「款项来自/去往账套之外」；指定了则对手方是一个**真实账户**，账本账户完全不参与。" +
+                "**类型约束按记账类型分工**：收入/支出的对手方只能是 " + INCOME_EXPENSE_COUNTERPARTY_TYPE_HINT +
+                "（往来账户），按主键或按名命中资金/负债账户一律 400；转账的对手方只能是 " + TRANSFER_ACCOUNT_TYPE_HINT + "（见上）。" +
+                "counterpartyName 命不中既有可见账户时会**自动创建为个人往来账户**（期初金额 0，故不写期初分录），" +
+                "这条新建路径天然满足收支的对手方类型约束。" +
                 "账本账户对任何人不呈现，用户既不需要也无需选择它。" +
                 "**分类可选**（categoryId 或 categoryName，两者皆空即「未分类」）：" +
                 "与对手方同一取舍——给了主键按主键取，取不到即 400（分类按账套隔离，越界的主键在库里不该存在）；" +
@@ -450,6 +460,7 @@ public sealed class TransactionEndpoints : IEndpoint
                         actor,
                         account.CurrencyCode,
                         accounts,
+                        editable.CounterpartyAccount.Id,
                         cancellationToken);
 
                     if (counterpartyFailure is not null)
@@ -515,8 +526,12 @@ public sealed class TransactionEndpoints : IEndpoint
                 "且每账户至多一条，改它会让这两条不变量同时失效。" +
                 "**可改字段**：accountId（主账户，收入/支出时是收入/支出账户，转账时是**转出账户**）、" +
                 "amount、occurredAt、summary、remark、categoryId / categoryName、" +
-                "counterpartyAccountId / counterpartyName（语义与新建完全一致：转账时必填且须为 " +
-                TRANSFER_ACCOUNT_TYPE_HINT + "，收支留空即落该币种账本账户，按名命不中会新建个人往来账户）。" +
+                "counterpartyAccountId / counterpartyName（语义与新建一致：转账时必填且须为 " +
+                TRANSFER_ACCOUNT_TYPE_HINT + "，收支的对手方只能是 " + INCOME_EXPENSE_COUNTERPARTY_TYPE_HINT +
+                "、留空即落该币种账本账户、按名命不中会新建个人往来账户）。" +
+                "**收支的历史对手方原样保留**：规则收紧前记下的账，对手方可能正是资金/负债账户；" +
+                "本次请求只要**不更换**这个对手方（主键或按名解析到的仍是同一账户），保存照旧通过，" +
+                "改金额 / 摘要等其他字段不会因此被挡。改选别的账户时才按上述类型约束判定。" +
                 "**请求体不含 currencyCode**：交易表没有币种列，币种由主账户决定，" +
                 "对手方账户的币种必须与主账户一致（否则 400，与新建同一口径）。" +
                 "**标签（tagIds / tagNames）是整体替换**：本字段代表这笔交易改完之后**应有的全部标签**，" +
@@ -544,6 +559,9 @@ public sealed class TransactionEndpoints : IEndpoint
     /// <param name="actor">当前操作者。</param>
     /// <param name="currencyCode">交易币种（已与目标账户核对一致）。</param>
     /// <param name="accounts">账户服务。</param>
+    /// <param name="preservedCounterpartyAccountId">
+    /// 改账时**保持原样**的对手方账户主键；新建时为 <c>null</c>。
+    /// </param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>
     /// 对手方账户（**为 <c>null</c> 表示「未指定」**，由服务层落回该币种的系统账本账户）
@@ -559,6 +577,19 @@ public sealed class TransactionEndpoints : IEndpoint
     /// </list>
     /// 与名解析复用 <see cref="IAccountService.FindVisibleByNameAsync"/> 的可见性口径，
     /// 不用「按名全库查」——那会按名命中一个用户看不见的账户，并把它直接写进一笔真实交易。
+    /// <para>
+    /// **命中既有账户后还要过类型这一关**：收入/支出的对手方只能是往来账户
+    /// （<see cref="AccountTypeExtensions.IsIncomeExpenseCounterparty"/>）。按主键或按名命中的
+    /// 钱账户一律字段级 400，而不是「默默记成一笔两个钱账户之间的移动」——那是转账的语义，
+    /// 两种记账混同后，明细页与收支统计都会多出解释不清的行。按名新建出来的本来就是往来账户，
+    /// 天然通过；两者皆空落账本账户的路径不受影响。
+    /// </para>
+    /// <para>
+    /// **改账保持原对手方不变时豁免类型校验**：<paramref name="preservedCounterpartyAccountId"/>
+    /// 是这笔交易当前的对手方账户主键。规则收紧之前记下的收支，对手方可能正是资金/负债账户；
+    /// 用户只改金额或摘要时不该被一条新规则挡住，故解析结果与它相同即跳过校验。一旦改选别的账户，
+    /// 仍按新规则判定——豁免只认**同一个主键**，不认名字，借「把名字重敲一遍」绕不过去。
+    /// </para>
     /// <para>
     /// **自动创建前不再单独做重名校验**：<see cref="IAccountService.FindVisibleByNameAsync"/> 的可见集合
     /// （公共账户 ∪ 本人个人账户）恰好覆盖了「个人账户重名」可能命中的全部行——若该范围内已有同名账户，
@@ -577,6 +608,7 @@ public sealed class TransactionEndpoints : IEndpoint
         User actor,
         string currencyCode,
         IAccountService accounts,
+        int? preservedCounterpartyAccountId,
         CancellationToken cancellationToken)
     {
         if (counterpartyAccountId is { } counterpartyId)
@@ -589,9 +621,14 @@ public sealed class TransactionEndpoints : IEndpoint
                 return (null, Results.NotFound(new { message = "对手方账户不存在" }));
             }
 
-            return string.Equals(byId.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase)
-                ? (byId, null)
-                : (null, CurrencyMismatch(byId.CurrencyCode, currencyCode, "对手方账户"));
+            if (!string.Equals(byId.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return (null, CurrencyMismatch(byId.CurrencyCode, currencyCode, "对手方账户"));
+            }
+
+            return byId.Id != preservedCounterpartyAccountId && !byId.Type.IsIncomeExpenseCounterparty()
+                ? (null, CounterpartyAccountTypeProblem(byId, "counterpartyAccountId"))
+                : (byId, null);
         }
 
         var name = counterpartyName?.Trim();
@@ -606,9 +643,14 @@ public sealed class TransactionEndpoints : IEndpoint
 
         if (existing is not null)
         {
-            return string.Equals(existing.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase)
-                ? (existing, null)
-                : (null, CurrencyMismatch(existing.CurrencyCode, currencyCode, "对手方账户"));
+            if (!string.Equals(existing.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return (null, CurrencyMismatch(existing.CurrencyCode, currencyCode, "对手方账户"));
+            }
+
+            return existing.Id != preservedCounterpartyAccountId && !existing.Type.IsIncomeExpenseCounterparty()
+                ? (null, CounterpartyAccountTypeProblem(existing, "counterpartyName"))
+                : (existing, null);
         }
 
         // 不存在即创建为**个人往来账户**：期初金额恒为 0，故不会写出期初分录，
@@ -939,6 +981,19 @@ public sealed class TransactionEndpoints : IEndpoint
         });
 
     /// <summary>
+    /// 构造「账户类型不能作为收入/支出对手方」的字段级 400。
+    /// </summary>
+    /// <param name="account">类型不合规的账户。</param>
+    /// <param name="field">请求体中该账户对应的字段名
+    /// （按主键解析时是 <c>counterpartyAccountId</c>，按名解析时是 <c>counterpartyName</c>）。</param>
+    /// <returns>400 响应。</returns>
+    private static IResult CounterpartyAccountTypeProblem(Account account, string field) =>
+        Results.ValidationProblem(new Dictionary<string, string[]>
+        {
+            [field] = [$"对手方「{account.Name}」的类型是 {account.Type}，收入/支出的对手方只能是 {INCOME_EXPENSE_COUNTERPARTY_TYPE_HINT}"],
+        });
+
+    /// <summary>
     /// 解析本次请求的「操作者 + 当前账套」。
     /// </summary>
     /// <param name="context">当前 HTTP 上下文。</param>
@@ -1150,6 +1205,10 @@ public sealed class TransactionEndpoints : IEndpoint
 /// 没有「款项来自/去往账套之外」这一说，故不接受留空；两端类型都须满足
 /// <c>AccountTypeExtensions.IsTransferAccount</c>，且不能是同一个账户。
 /// </para>
+/// <para>
+/// 收入/支出时它**只能是往来账户**（<c>AccountTypeExtensions.IsIncomeExpenseCounterparty</c>）：
+/// 指向资金/负债账户会得到字段级 400。两者皆空仍落该币种的系统账本账户。
+/// </para>
 /// </param>
 /// <param name="CounterpartyName">
 /// 对手方账户名称，可选。用户**手工输入**（未命中候选）时传它；不存在则自动创建为个人往来账户。
@@ -1157,6 +1216,10 @@ public sealed class TransactionEndpoints : IEndpoint
 /// <para>
 /// <c>type = Transfer</c> 时**不接受本字段**（400）：按名自动创建的是往来账户，
 /// 而转账只允许资金账户与负债账户，接受它等于绕开该限制。
+/// </para>
+/// <para>
+/// 收入/支出按名**命中既有的资金/负债账户**时同样 400：对手方只能是往来账户；
+/// 按名新建出来的本来就是往来账户，不受影响。
 /// </para>
 /// </param>
 /// <param name="CategoryId">
@@ -1218,14 +1281,16 @@ public sealed record TransactionRequest(
 /// <param name="Summary">交易摘要，必填，128 位以内。</param>
 /// <param name="Remark">备注，可选，256 位以内；**留空即清空备注**（覆盖而非保留）。</param>
 /// <param name="CounterpartyAccountId">
-/// 对手方账户主键，可选。语义与新建完全一致：交易类型为 <c>Transfer</c> 时它**必填且为转入账户**
+/// 对手方账户主键，可选。语义与新建一致：交易类型为 <c>Transfer</c> 时它**必填且为转入账户**
 /// （两端都须满足转账账户限制、不能是同一个账户）；收支可留空，留空即落回主账户**所属币种**的
-/// 系统账本账户（按新主账户的币种取，故改到别的币种账户上也不会跨币种）。
+/// 系统账本账户（按新主账户的币种取，故改到别的币种账户上也不会跨币种）；收支的对手方须为**往来账户**，
+/// 但**保持这笔交易原有的对手方不变**时豁免（兼容规则收紧前的历史数据）。
 /// <para>与 <paramref name="CounterpartyName"/> 同时给出时**以本字段为准**（主键比名称精确）。</para>
 /// </param>
 /// <param name="CounterpartyName">
 /// 对手方账户名称，可选。用户**手工输入**（未命中候选）时传它；不存在则自动创建为个人往来账户。
-/// 与新建同一口径：交易类型为 <c>Transfer</c> 时不接受本字段（400）。
+/// 与新建同一口径：交易类型为 <c>Transfer</c> 时不接受本字段（400）；收入/支出按名命中资金/负债账户
+/// 同样 400，但**保持原有对手方不变**时豁免（兼容历史数据）。
 /// </param>
 /// <param name="CategoryId">
 /// 分类主键，可选。与 <paramref name="CategoryName"/> 同时给出时以本字段为准；

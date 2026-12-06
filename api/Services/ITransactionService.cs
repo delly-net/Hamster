@@ -332,9 +332,10 @@ public interface ITransactionService
     /// </returns>
     /// <remarks>
     /// **为什么不能拿 <see cref="SumSignedAmountsAsync"/> 的结果按账户相加**：收入与支出各是一条
-    /// **等额反向**的明细，而**对手方也可以是一个钱账户**——记账端点解析对手方时会接受任意可见账户
-    /// （见 <c>TransactionEndpoints.ResolveCounterpartyAsync</c>），故「收入 100 从 A 收到 B」会在这两个
-    /// 账户上各留下一条 100 的明细，按账户汇总后是 200。本方法故必须**同时**限定交易类型与明细方向，
+    /// **等额反向**的明细，而**历史上对手方也可以是一个钱账户**——收支被收敛为往来账户之前，
+    /// 记账端点解析对手方时接受任意可见账户（见 <c>TransactionEndpoints.ResolveCounterpartyAsync</c>），
+    /// 故「收入 100 从 A 收到 B」会在这两个账户上各留下一条 100 的明细，按账户汇总后是 200。
+    /// 新记账已不允许这种形状，但历史数据仍在，本方法故必须**同时**限定交易类型与明细方向，
     /// 只取「主账户」那一侧（与 <c>EntryQueryRow.IsPrimary</c> 是同一条判据）。
     /// <para>
     /// **两个界点都做 ±1 秒预筛、精确判定在 C# 侧**：与 <see cref="SumSignedAmountsAsync"/> 同因

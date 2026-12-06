@@ -63,20 +63,38 @@ export const ACCOUNT_TYPE_OPTIONS: { value: AccountType; label: string }[] = [
  * 依据一句话：往来账户记录的是「谁欠谁」而不是「钱放在哪」。由此推出三个消费点，
  * 它们共用本数组而不是各写一份清单（同一集合写两遍必然漂移）：
  *
- * 1. **转账的两个端点**（`EntryRecordForm.vue` 的对手方候选）：钱在两处「钱」之间挪动。
- * 2. **记账页的主账户 / 转出账户候选**（同文件）：那是「这笔钱记到哪个账户」，
+ * 1. **转账的两个端点**（`EntryRecordForm.vue` 与 `EntryEditDialog.vue` 的对手方候选）：
+ *    钱在两处「钱」之间挪动。
+ * 2. **记账页的主账户 / 转出账户候选**（同组件）：那是「这笔钱记到哪个账户」，
  *    与「谁欠谁」无关；若放开往来账户，记到它上面的流水在「账目明细」页将不可见。
  * 3. **账目明细页的账户筛选项与明细行**（`EntryQueryView.vue`）：该页回答的是
  *    「钱动在哪个账户」，往来账户上的明细是另一本账（明细行的排除在后端做）。
  *
- * **对手方候选是刻意不在其列的**：收入/支出下「支出 现金 → 老王」正是记到往来账户上的写法，
- * 把往来账户挡在对手方候选中等于砍掉这个功能。
+ * **收入/支出的对手方不在此列**，它用的是下面的 `CONTACT_ACCOUNT_TYPES`。
  *
  * 这是后端 `AccountTypeExtensions.IsMoneyAccount` 的前端镜像（`IsTransferAccount` 是它
  * 在转账语境下的名字，两者恒等）：后端会拒绝其余类型（400），此处少几项只是不让用户
  * 先选中再被挡下（与按币种过滤候选同一取舍）。
  */
 export const MONEY_ACCOUNT_TYPES: readonly AccountType[] = ['Fund', 'Liability']
+
+/**
+ * 「**收入/支出对手方**」的账户类型——只有往来账户。
+ *
+ * 收入与支出的对手方回答的是「这笔钱从谁那里来 / 花到了谁身上」，记的是谁欠谁，
+ * 正是往来账户的定义。钱账户作为收支对手方会把「账户之间的挪动」记成一笔收支，
+ * 与转账混同；账本账户是系统内部账户，只在两侧都留空时由后端落点，不在此列。
+ *
+ * 与 `MONEY_ACCOUNT_TYPES` 是一对**按记账类型分工**的集合：
+ * - 转账的对手方用 `MONEY_ACCOUNT_TYPES`（钱在两处「钱」之间挪动）；
+ * - 收入/支出的对手方用本数组；
+ * - 三种记账的主账户仍一律用 `MONEY_ACCOUNT_TYPES`。
+ *
+ * 这是后端 `AccountTypeExtensions.IsIncomeExpenseCounterparty` 的前端镜像。
+ * 前端收敛候选只是体验层，真正的防线在后端：`POST/PUT /api/transactions` 会对
+ * 非往来账户的收支对手方返回字段级 400（改账保持历史原对手方不变的除外）。
+ */
+export const CONTACT_ACCOUNT_TYPES: readonly AccountType[] = ['Contact']
 
 /** 账户（后端不回传内部明细）。 */
 export interface Account {

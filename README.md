@@ -599,10 +599,20 @@ counterparty comes from one of four places:
 
 | Counterparty | Trigger | Meaning |
 |---|---|---|
-| By primary key | `counterpartyAccountId` names a visible account | A movement of funds between **two real accounts** |
-| By name, found | `counterpartyName` matches an existing visible account | The same — the name is only a lookup, nothing is created |
+| By primary key | `counterpartyAccountId` names a visible account of the type the posting allows | The counterparty is a real account (Contact for income/expense, Fund/Liability for a transfer) |
+| By name, found | `counterpartyName` matches an existing visible account of that type | The same — the name is only a lookup, nothing is created |
 | By name, created | `counterpartyName` matches nothing visible | An **Contact** account is auto-created (personal, opening balance 0, so no opening entry) and handled as above |
 | Ledger account | Both empty | "The money came from / went outside the account set" |
+
+**The allowed counterparty type depends on the transaction type.** For income and expenses the
+counterparty is "who the money came from / went to", i.e. a **Contact account only**
+(`AccountTypeExtensions.IsIncomeExpenseCounterparty`); a Fund or Liability account behind
+`counterpartyAccountId` or matched by `counterpartyName` is a 400 on that field. For transfers the
+counterparty is the destination account and must be a **Fund or Liability account** (see the transfer
+table below). The two sets are disjoint: money is not "who owes whom". The name-created path is
+always a Contact account, so it satisfies the income/expense rule by construction; the ledger
+fallback is a system-internal balancing account rather than a user-selected counterparty, so it is
+not an exception to the rule.
 
 The **category is optional** and comes from one of three places, resolved by the same
 "primary key wins, otherwise by name" rule:
@@ -660,8 +670,10 @@ through (or merely ignoring the field) would let a transfer's counterparty walk 
 
 Failure contract: 400 without the account-set header, or for an invalid `type` / `amount` /
 `occurredAt` / text / tag name (≤32), or when **the two accounts disagree on currency** (including a
-`currencyCode` that does not match them), or on any of the four transfer-specific validations above,
-or when a `categoryId` — or any id in `tagIds` — **does not exist in the current account set** (a 400
+`currencyCode` that does not match them), or when an **income/expense counterparty resolves to a
+non-Contact account** (`counterpartyAccountId` or `counterpartyName`), or on any of the four
+transfer-specific validations above, or when a `categoryId` — or any id in `tagIds` — **does not
+exist in the current account set** (a 400
 on that field, *not* a 404 — see below); **404 when an account is invisible, missing, or belongs to
 another account set** (all three answer alike so the endpoint cannot be used to probe for other
 people's accounts).
@@ -948,7 +960,7 @@ key: it never displays the counts, and if the request fails it silently keeps th
 
 | Endpoint | Auth | Description |
 |---|---|---|
-| `PUT /api/transactions/{id}` | Bearer | Rewrites an already-recorded income, expense or transfer (200). The body mirrors `POST` but carries **no `type` and no `currencyCode`**: `{ accountId, amount, occurredAt, summary, remark, counterpartyAccountId, counterpartyName, categoryId, categoryName, tagIds, tagNames }`, every field governed by the same rules as `POST`. Returns the rewritten transaction (with `id` / `accountName` / `counterpartyName` / `categoryName` / `tags`) |
+| `PUT /api/transactions/{id}` | Bearer | Rewrites an already-recorded income, expense or transfer (200). The body mirrors `POST` but carries **no `type` and no `currencyCode`**: `{ accountId, amount, occurredAt, summary, remark, counterpartyAccountId, counterpartyName, categoryId, categoryName, tagIds, tagNames }`, every field governed by the same rules as `POST` — with one exception: an income/expense counterparty that is **left unchanged** keeps passing even if it is not a Contact account (legacy data; see below). Returns the rewritten transaction (with `id` / `accountName` / `counterpartyName` / `categoryName` / `tags`) |
 
 **What is rewritten is the whole transaction, not a single entry row.** A transaction consists of one
 debit and one credit; both are **rewritten together** with their directions unchanged, so
@@ -976,6 +988,14 @@ follows the **new primary account**. In an edit the account is already given, an
 top of it would only add "the currency disagrees with the primary account" 400s — noise. The
 counterparty's currency must still match the primary account's (400 otherwise, same rule as
 recording) — changing the account changes the currency, and cross-currency is still refused.
+
+**An unchanged income/expense counterparty keeps passing the type check**, even when it is a Fund or
+Liability account: before the rule was tightened the endpoint accepted any visible account there, so
+those rows may exist. If the request resolves to the **same account id** the transaction already uses
+as its counterparty (`preservedCounterpartyAccountId`), the Contact-only check is skipped, and the
+user can still fix the amount, summary and so on. Picking a different account applies the current
+rule; the exemption is by primary key, never by name, so retyping the old name does not launder a new
+choice.
 
 `occurredAt` is **required** on this endpoint, deliberately unlike `POST`'s "omitted means now": this
 request is a full replacement (an empty remark clears the remark), so reading a missing time as "keep
@@ -1290,11 +1310,11 @@ transaction only. The direction is expressed by the row's table (and by the colu
 — storing expenses as negative numbers would make "how much did I spend this month" require a negation
 first, and a negation that gets forgotten shows spending as an upward line.
 
-**Summing only the primary side is not an optimisation, it is a correctness requirement.** The
-counterparty of an income or expense can itself be a money account (the record endpoints accept any
-visible account as counterparty, `TransactionEndpoints.ResolveCounterpartyAsync`), so "received 100 from
-account B into account A" leaves a 100 entry on *each* of the two money accounts. Summing by account
-alone would return 200. Hence `ITransactionService.SumPrimaryAmountsAsync` filters on **both** the
+**Summing only the primary side is not an optimisation, it is a correctness requirement.** Before
+income/expense counterparties were restricted to Contact accounts, the counterparty could itself be a
+money account, so a historical "received 100 from account B into account A" leaves a 100 entry on
+*each* of the two money accounts. Summing by account alone on those rows would return 200. Hence
+`ITransactionService.SumPrimaryAmountsAsync` filters on **both** the
 transaction type and `entry.Direction == type.PrimaryDirection()` — the same predicate that
 `EntryQueryRow.IsPrimary` exposes — and rejects `Transfer` / `OpeningBalance`, which have no single-sided
 occurrence at all (rejecting is better than picking a direction and returning a plausible-looking wrong
@@ -1362,6 +1382,12 @@ usage count** from `GET /api/entries/counterparty-usage`: the page's own transac
 chosen category when there is one (any category otherwise), the account appearing as the
 counterparty. Ties keep the backend order, and a failed fetch silently keeps the default order —
 the ordering never blocks a posting.
+
+**Candidate types follow the posting type**: income/expense lists **Contact accounts only**, a
+transfer lists **Fund/Liability accounts only**. An income/expense counterparty may be left empty
+(the ledger fallback) or typed as a new name (auto-created as a personal Contact); a transfer must
+be picked from the candidates. The edit dialog follows the same rule. A historical income/expense
+whose counterparty is a money account can still be saved **unchanged**, and the dialog says so.
 
 ##### Recent same-type transactions on the record pages
 

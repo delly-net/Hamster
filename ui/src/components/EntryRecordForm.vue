@@ -25,11 +25,12 @@
  *   用过的摘要（去重、按最近使用倒序），由 `SummarySearchSelect` 呈现，选中后仍可继续编辑。
  *   它与上面几个候选的差别在于**候选的缺失不削弱可用性**：摘要任何文本都合法、也不创建任何记录，
  *   取不到候选只是少了一条捷径，故失败提示不占 `errorMessage`（见 `loadSummaryOptions`）。
- * - **对手方账户**（来源账户 / 目标账户 / 转入账户）：可留空，也可输入一个不存在的名字
- *   （`freeText: true`）。留空表示「款项来自/去往账套之外」，后端会落到该币种的系统账本账户；
- *   填了不存在的名字则由后端自动创建为个人往来账户。候选按**最近 30 天内的使用频次**倒序
- *   （本页记账类型、账户作为对手方出现的笔数；选了分类只数该分类，未选分类不限分类），
- *   见 `loadCounterpartyUsage`。
+ * - **对手方账户**（来源账户 / 目标账户 / 转入账户）：**类型随记账类型收敛**——
+ *   收入/支出只含往来账户，转账只含资金/负债。收支可留空，也可输入一个不存在的名字
+ *   （`freeText: true`）：留空表示「款项来自/去往账套之外」，后端会落到该币种的系统账本账户；
+ *   填了不存在的名字则由后端自动创建为个人往来账户（天然满足类型约束）。
+ *   候选按**最近 30 天内的使用频次**倒序（本页记账类型、账户作为对手方出现的笔数；
+ *   选了分类只数该分类，未选分类不限分类），见 `loadCounterpartyUsage`。
  * - **标签**：可选、**可多个**、**不设上限**。与分类一样接受候选之外的新名字（后端自动创建），
  *   与分类的差别只有两处：基数（多值）与提交形状（`tagIds` + `tagNames` **两份合并**，
  *   而分类是「有主键就不传名字」的二选一）。同样与币种无关、不区分收入/支出/转账。
@@ -51,7 +52,11 @@ import RecentEntryList from '@/components/RecentEntryList.vue'
 import SummarySearchSelect from '@/components/SummarySearchSelect.vue'
 import TagMultiSelect from '@/components/TagMultiSelect.vue'
 import { useAccountSetsStore } from '@/stores/accountSets'
-import { MONEY_ACCOUNT_TYPES, useAccountsStore } from '@/stores/accounts'
+import {
+  CONTACT_ACCOUNT_TYPES,
+  MONEY_ACCOUNT_TYPES,
+  useAccountsStore,
+} from '@/stores/accounts'
 import { useCategoriesStore } from '@/stores/categories'
 import { useCurrenciesStore } from '@/stores/currencies'
 import { RECENT_SAME_TYPE_LIMIT, useEntriesStore } from '@/stores/entries'
@@ -242,21 +247,26 @@ const primaryAccountOptions = computed(() =>
 )
 
 /**
- * 对手方账户的候选：币种一致，类型上**只有转账才收敛到钱账户**。
+ * 对手方账户的候选：币种一致，类型**按记账类型分工**——收入/支出只含往来账户，
+ * 转账只含钱账户（资金/负债）。
  *
- * 与主账户的差异是刻意的：收入/支出的对手方**正是**往来账户的落点——
- * 「支出 现金 → 老王」的对手方就是老王，把往来账户挡在这里等于砍掉这个用法；
- * 而转账的两端都是钱（钱在两处「钱」之间挪动），往来账户不参与，后端也会 400
- * （`AccountTypeExtensions.IsTransferAccount`）。
+ * 收入的对手方是「钱从谁来」，支出是「钱花给了谁」，记的都是谁欠谁：往来账户正是这个角色
+ * （「支出 现金 → 老王」的对手方就是老王）。钱账户作为收支对手方，会把两个账户之间的挪动
+ * 记成一笔收支，与转账混同，故不在收支的候选里。
+ * 转账相反：钱在两处「钱」之间挪动，两端都必须是钱账户，往来账户不参与。
+ *
+ * 与后端同一口径：`AccountTypeExtensions.IsIncomeExpenseCounterparty` / `IsTransferAccount`；
+ * 前端收敛候选只是体验层，后端还会拒绝绕过界面的请求（收支传非往来账户对手方 → 400）。
  *
  * 过滤之后按**近 30 天的使用频次**稳定降序（见 `loadCounterpartyUsage`）：经常作为这个分类的
  * 对手方出现的账户排在前面。频次取不到时原序不变——排序只是便利，不削弱「这些账户都可选」。
  */
 const counterpartyOptions = computed(() => {
+  const allowedTypes = isTransfer.value ? MONEY_ACCOUNT_TYPES : CONTACT_ACCOUNT_TYPES
   const candidates = accountsStore.accounts.filter(
     (account) =>
       account.currencyCode === selectedCurrencyCode.value &&
-      (!isTransfer.value || MONEY_ACCOUNT_TYPES.includes(account.type)),
+      allowedTypes.includes(account.type),
   )
 
   const usage = counterpartyUsage.value
@@ -1010,7 +1020,8 @@ onMounted(async () => {
 
         <div class="field">
           <label class="label" for="record-counterparty">{{ counterpartyLabel }}</label>
-          <!-- 转账的转入账户必须从候选中选定（freeText: false）：转账两端都是真实账户，
+          <!-- 对手方类型按记账类型收敛（见 counterpartyOptions）：收入/支出只列往来账户，
+               转账只列资金/负债账户。转账的转入账户还必须从候选中选定（freeText: false）：
                不存在的名字会被后端创建为往来账户，而转账只允许资金与负债账户。
                候选次序按该账户近 30 天作为对手方的使用频次倒序（见 counterpartyOptions） -->
           <AccountSearchSelect
