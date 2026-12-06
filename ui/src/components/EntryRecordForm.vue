@@ -11,25 +11,31 @@
  * `--entry-color*`（绿/红/蓝）折好，提交按钮与成功提示直接取用。故本组件没有一处
  * 「哪种 mode 用哪种颜色」的分支——颜色定义只有一个地方，就是 `base.css`。
  *
- * 表单按「币种 → 主账户 → 对手方账户」的顺序自上而下填写，三者是联动的：
+ * 表单字段自上而下的顺序是「币种 → 主账户 → 分类 → 摘要 → 对手方账户 → 金额 → 发生时间 → 标签 → 备注」，
+ * 其中前几项是联动的：
  * - **币种在最前**：它是其余字段的筛选条件，先定币种才能给出该币种的账户候选。
  *   换币种会清空两个账户选择——留着上一个币种选好的账户，提交必然撞上后端的跨币种校验。
  * - **主账户**（收入账户 / 支出账户 / 转出账户）：必须从候选中选定，**不接受不存在的名字**
- *   （`freeText: false`）——记到不存在的账户上没有意义。
- * - **对手方账户**（来源账户 / 目标账户 / 转入账户）：可留空，也可输入一个不存在的名字
- *   （`freeText: true`）。留空表示「款项来自/去往账套之外」，后端会落到该币种的系统账本账户；
- *   填了不存在的名字则由后端自动创建为个人往来账户。
+ *   （`freeText: false`）——记到不存在的账户上没有意义。提交成功后它与币种**保留不变**，
+ *   其余字段清空（见 `resetFieldsAfterSubmit`）。
  * - **分类**：可留空（即「未分类」），也可输入一个不存在的名字——后端会在当前账套内自动创建它。
  *   它与币种无关（换币种不清空），也不区分收入/支出/转账，故不参与上面那套联动。
- * - **标签**：可选、**可多个**、**不设上限**。与分类一样接受候选之外的新名字（后端自动创建），
- *   与分类的差别只有两处：基数（多值）与提交形状（`tagIds` + `tagNames` **两份合并**，
- *   而分类是「有主键就不传名字」的二选一）。同样与币种无关、不区分收入/支出/转账。
+ *   它排在主账户之后：选定分类会收窄对手方候选的排序范围（见下一条）。
  * - **摘要**：自由文本，但**可以从历史摘要里选一条再改**——候选是本账套内**本页这一种类型**
  *   用过的摘要（去重、按最近使用倒序），由 `SummarySearchSelect` 呈现，选中后仍可继续编辑。
  *   它与上面几个候选的差别在于**候选的缺失不削弱可用性**：摘要任何文本都合法、也不创建任何记录，
  *   取不到候选只是少了一条捷径，故失败提示不占 `errorMessage`（见 `loadSummaryOptions`）。
+ * - **对手方账户**（来源账户 / 目标账户 / 转入账户）：可留空，也可输入一个不存在的名字
+ *   （`freeText: true`）。留空表示「款项来自/去往账套之外」，后端会落到该币种的系统账本账户；
+ *   填了不存在的名字则由后端自动创建为个人往来账户。候选按**最近 30 天内的使用频次**倒序
+ *   （本页记账类型、账户作为对手方出现的笔数；选了分类只数该分类，未选分类不限分类），
+ *   见 `loadCounterpartyUsage`。
+ * - **标签**：可选、**可多个**、**不设上限**。与分类一样接受候选之外的新名字（后端自动创建），
+ *   与分类的差别只有两处：基数（多值）与提交形状（`tagIds` + `tagNames` **两份合并**，
+ *   而分类是「有主键就不传名字」的二选一）。同样与币种无关、不区分收入/支出/转账。
  *
- * 候选数据（账户、分类、标签与摘要）的生命周期与本表单的字段是两件事：字段在每次复位时留空，而**候选缓存
+ * 候选数据（账户、分类、标签与摘要）的生命周期与本表单的字段是两件事：字段在复位时清空
+ * （提交成功后保留币种与主账户，见 `resetFieldsAfterSubmit`），而**候选缓存
  * 在提交成功后作废**——一笔交易会改变账户余额、还可能按名新建往来账户、分类与标签，留着旧候选就是拿
  * 记账前的数回答「这笔钱从哪出」；摘要候选同理：刚记下的那句话大概率还没进候选，留着旧的那一份
  * 就是拿记账前的写法回答「上次是怎么写的」。作废后不立即重拉，由下一次需要候选时补上（见 `onFormFocusIn`）；
@@ -143,6 +149,21 @@ const counterpartyAccountId = ref<number | null>(null)
 const counterpartyAccountText = ref('')
 
 /**
+ * 对手方账户在最近 30 天内的使用频次（账户主键 → 交易笔数）。
+ *
+ * 只是**排序依据**：取不到时保持空 Map，候选按后端原序呈现（见 `loadCounterpartyUsage`）。
+ */
+const counterpartyUsage = ref<ReadonlyMap<number, number>>(new Map())
+
+/**
+ * 使用频次请求的序号。
+ *
+ * 分类一变就重取一次，而网络响应不一定按发出顺序到达；只让**最后一次**请求的结果落地，
+ * 否则快速切换分类时旧分类的排序会覆盖新分类的排序——那是一次实打实的错序，不是「稍旧的数据」。
+ */
+let usageRequestSeq = 0
+
+/**
  * 分类：可留空（即「未分类」，后端接受），也可输入一个尚不存在的名字。
  *
  * 与账户同样的两个 ref：从候选中点选时 `id` 有值，手工输入新名字时只有文本有值——
@@ -214,14 +235,29 @@ const primaryAccountOptions = computed(() =>
  * 「支出 现金 → 老王」的对手方就是老王，把往来账户挡在这里等于砍掉这个用法；
  * 而转账的两端都是钱（钱在两处「钱」之间挪动），往来账户不参与，后端也会 400
  * （`AccountTypeExtensions.IsTransferAccount`）。
+ *
+ * 过滤之后按**近 30 天的使用频次**稳定降序（见 `loadCounterpartyUsage`）：经常作为这个分类的
+ * 对手方出现的账户排在前面。频次取不到时原序不变——排序只是便利，不削弱「这些账户都可选」。
  */
-const counterpartyOptions = computed(() =>
-  accountsStore.accounts.filter(
+const counterpartyOptions = computed(() => {
+  const candidates = accountsStore.accounts.filter(
     (account) =>
       account.currencyCode === selectedCurrencyCode.value &&
       (!isTransfer.value || MONEY_ACCOUNT_TYPES.includes(account.type)),
-  ),
-)
+  )
+
+  const usage = counterpartyUsage.value
+  if (usage.size === 0) {
+    return candidates
+  }
+
+  // 按最近 30 天作为对手方出现的笔数降序；没出现过的账户以 0 计。
+  // `Array.prototype.sort` 自 ES2019 起保证稳定，故等值项（含全部为 0 的那一组）
+  // 保持后端给出的原序，不会因为一次重排而随机跳动。
+  return [...candidates].sort(
+    (left, right) => (usage.get(right.id) ?? 0) - (usage.get(left.id) ?? 0),
+  )
+})
 
 /**
  * 分类候选：当前账套内的**启用**分类（停用的不再供新记账选择）。
@@ -410,7 +446,8 @@ async function loadOptions(): Promise<boolean> {
 /**
  * 复位表单：币种回到默认币种、**主账户留空**、对手方清空、分类与标签清空、时间回到此刻。
  *
- * **账户一律不预填第一个候选**（初始打开、提交成功后、点【重置】三处同此口径，均由本函数达成）。
+ * **账户一律不预填第一个候选**（初始打开与点【重置】两处走本函数；提交成功后走
+ * {@link resetFieldsAfterSubmit}，保留用户刚选过的账户——那条例外见该函数的说明）。
  * 账户是「这笔钱记到哪」的决定性信息，预填一个用户没有选过的账户，等于把一个默认值伪装成
  * 已经做过的决定——不察的人会把账记到并非本意的账户上，且这类错误在明细里与正常记账无从区分。
  * 空账户不会漏网：`submit()` 的「请选择{主账户}」在校验链里先于发请求，字段名还随记账类型变
@@ -441,6 +478,31 @@ function resetFields(): void {
   draftOccurredAt.value = nowLocalInput()
   draftSummary.value = ''
   draftRemark.value = ''
+}
+
+/**
+ * 提交成功后的复位：保留**币种与主账户**，其余字段按 {@link resetFields} 清空。
+ *
+ * **这不是「预填默认账户」**：#55 反对的是系统在用户没选过的情况下挑一个账户，而这里保留的
+ * 是用户刚刚亲手选定、且刚刚据以记下这一笔的那个账户。连续记账时下一笔多半仍记到同一账户，
+ * 每笔重选一次只是多一步；余额会随候选缓存作废后的补拉而更新（见 `clearOptionCaches` 与
+ * `onFormFocusIn`），保留的只是「记到哪」，不是记账前的旧余额。
+ *
+ * **币种一并保留**：账户候选按币种筛选，只留账户、把币种退回默认，会让保留的账户落到
+ * 另一种币种的候选之外，输入框里的名字与候选项当场对不上。
+ *
+ * 初始打开与【重置】仍走 {@link resetFields}，账户留空——那才是「不预填」的边界。
+ */
+function resetFieldsAfterSubmit(): void {
+  const currencyCode = selectedCurrencyCode.value
+  const accountId = primaryAccountId.value
+  const accountText = primaryAccountText.value
+
+  resetFields()
+
+  selectedCurrencyCode.value = currencyCode
+  primaryAccountId.value = accountId
+  primaryAccountText.value = accountText
 }
 
 /**
@@ -546,6 +608,37 @@ async function loadSummaryOptions(): Promise<void> {
   } catch (error) {
     const reason = error instanceof ApiError ? error.message : '网络异常'
     summaryError.value = `历史摘要加载失败：${reason}，可直接输入`
+  }
+}
+
+/**
+ * 取对手方账户的最近 30 天使用频次（本页记账类型；有分类主键时只看该分类）。
+ *
+ * 触发时机：进入本页、切换账套、**分类主键变化**、记账成功之后。分类为手工输入的新名字时
+ * 没有主键，按「未选分类」取数（不限分类）——那正是此时唯一说得通的统计口径。
+ *
+ * **失败静默回落默认次序**：排序只是候选排序的一种便利，不影响这笔账能不能记；
+ * 在表单里为它挂一条错误提示，会让一次可选数据的失败看起来像记账失败。取不到就保持原序，
+ * 用户照常能从完整候选里选到目标账户。
+ *
+ * 请求带序号（{@link usageRequestSeq}），只有最后一次的结果落地：分类快速切换时，
+ * 旧分类的排序不得覆盖新分类的排序。
+ */
+async function loadCounterpartyUsage(): Promise<void> {
+  const sequence = ++usageRequestSeq
+  try {
+    const usage = await entriesStore.loadCounterpartyUsage(categoryId.value, props.mode)
+    if (sequence !== usageRequestSeq) {
+      return
+    }
+
+    counterpartyUsage.value = new Map(usage.map((item) => [item.accountId, item.usageCount]))
+  } catch {
+    if (sequence !== usageRequestSeq) {
+      return
+    }
+
+    counterpartyUsage.value = new Map()
   }
 }
 
@@ -693,11 +786,16 @@ async function submit(): Promise<void> {
       tagNames,
     })
 
-    // 记账后清空并可立即接着记下一笔：金额与摘要是逐笔的，沿用上一笔只会导致误提交
-    resetFields()
+    // 记账后清空并可立即接着记下一笔：金额与摘要是逐笔的，沿用上一笔只会导致误提交。
+    // 币种与主账户保留（见 `resetFieldsAfterSubmit`）：下一笔多半仍记到同一账户，
+    // 而余额会随下面的候选缓存作废 + 补拉而更新，保留的不是记账前的旧余额
+    resetFieldsAfterSubmit()
     // 账户与分类的候选缓存一并作废：后端可能刚按名新建了往来账户/分类，各账户余额也必定已变，
     // 而候选行右侧显示的就是那个余额（见 `clearOptionCaches` 与 `onFormFocusIn`）
     clearOptionCaches()
+    // 刚记下的这一笔也改变了对手方的使用频次（分类已复位为「未选」，即不限分类），重取一次。
+    // 失败静默回落默认序，不影响下一笔记账
+    void loadCounterpartyUsage()
     // 转账提示读作「转出 A → 转入 B」：两个账户都是用户自己选的，方向和起止点必须一眼看清；
     // 收支则用「主账户（对手方）」的写法，对手方留空时呈现后端落的系统账本账户
     // 分类回显的是**后端落定的那个分类**（本次手工输入的名字可能是刚被自动创建的），
@@ -723,6 +821,13 @@ async function submit(): Promise<void> {
   }
 }
 
+// 分类主键变化即重取对手方使用频次：有主键时只数该分类，清空（含输入新名字）时不限分类。
+// 只监听主键而非文本——输入过程中每敲一个字都重取一次是白费的，而命中既有同名分类时
+// `CategorySearchSelect` 会同步反推出主键，那一刻才是统计口径真正变了
+watch(categoryId, () => {
+  void loadCounterpartyUsage()
+})
+
 // 账套切换后账户候选随之改变：重拉账户并复位表单，避免把账记到上一账套的账户上。
 // 未选择账套时清空，避免退出登录后仍残留可见数据（币种字典虽是全局的，也一并清掉）。
 watch(
@@ -740,6 +845,8 @@ watch(
       entriesStore.clearRecentSameType()
       // 摘要候选同理：上一账套的摘要不是本账套用过的写法
       entriesStore.clearSummaryOptions()
+      // 使用频次同理：上一账套的账户计数不是本账套的事实，留着会让候选按别人的使用习惯排序
+      counterpartyUsage.value = new Map()
       return
     }
 
@@ -752,6 +859,8 @@ watch(
     await loadRecentSameType()
     // 摘要候选同理：本账套名下的摘要与币种/账户/分类/标签字典无关，失败也不该留着上一账套的候选
     await loadSummaryOptions()
+    // 使用频次同理：它只按「账套 + 类型（+ 分类）」聚合，与表单候选的加载成败无关
+    await loadCounterpartyUsage()
   },
 )
 
@@ -767,6 +876,7 @@ onMounted(async () => {
   // 同上：与表单候选的加载互不依赖，成功与否都要取自己的那一份
   await loadRecentSameType()
   await loadSummaryOptions()
+  await loadCounterpartyUsage()
 })
 </script>
 
@@ -803,20 +913,9 @@ onMounted(async () => {
           />
         </div>
 
-        <div class="field">
-          <label class="label" for="record-counterparty">{{ counterpartyLabel }}</label>
-          <!-- 转账的转入账户必须从候选中选定（freeText: false）：转账两端都是真实账户，
-               不存在的名字会被后端创建为往来账户，而转账只允许资金与负债账户 -->
-          <AccountSearchSelect
-            v-model:id="counterpartyAccountId"
-            v-model:text="counterpartyAccountText"
-            input-id="record-counterparty"
-            :options="counterpartyOptions"
-            :placeholder="counterpartyPlaceholder"
-            :free-text="!isTransfer"
-          />
-        </div>
-
+        <!-- 分类紧跟在主账户之后：它是「这笔账因何而发生」，也是对手方候选排序的收窄条件
+             ——选定分类后，来源/目标/转入账户按该分类近 30 天的使用频次排列
+             （见 loadCounterpartyUsage）。摘要紧随分类：两者都是这笔账的描述，排在账户与金额之前 -->
         <div class="field field-wide">
           <label class="label" for="record-category">分类（可选）</label>
           <!-- 分类可留空（即「未分类」），也可直接输入一个尚不存在的名字——后端会为它自动创建分类。
@@ -827,6 +926,36 @@ onMounted(async () => {
             input-id="record-category"
             :options="categoryOptions"
             :placeholder="categoryPlaceholder"
+          />
+        </div>
+
+        <div class="field field-wide">
+          <label class="label" for="record-summary">摘要</label>
+          <!-- 可以从**历史摘要**里选一条填进来，选完仍可继续编辑（见 SummarySearchSelect 的文件头）。
+               候选是本账套内**本页这一种类型**用过的摘要，条数与内容都由后端按类型聚合决定 -->
+          <SummarySearchSelect
+            v-model:text="draftSummary"
+            input-id="record-summary"
+            :options="summaryOptions"
+            :placeholder="meta.summaryPlaceholder"
+          />
+          <!-- 候选取不到只是一条便利没了，摘要是自由文本、照常可以输入并提交，
+               故这条说明不占下面的 errorMessage，也不用醒目的错误色（同 loadSummaryOptions 的说明） -->
+          <p v-if="summaryError !== ''" class="tip">{{ summaryError }}</p>
+        </div>
+
+        <div class="field">
+          <label class="label" for="record-counterparty">{{ counterpartyLabel }}</label>
+          <!-- 转账的转入账户必须从候选中选定（freeText: false）：转账两端都是真实账户，
+               不存在的名字会被后端创建为往来账户，而转账只允许资金与负债账户。
+               候选次序按该账户近 30 天作为对手方的使用频次倒序（见 counterpartyOptions） -->
+          <AccountSearchSelect
+            v-model:id="counterpartyAccountId"
+            v-model:text="counterpartyAccountText"
+            input-id="record-counterparty"
+            :options="counterpartyOptions"
+            :placeholder="counterpartyPlaceholder"
+            :free-text="!isTransfer"
           />
         </div>
 
@@ -847,21 +976,6 @@ onMounted(async () => {
         <div class="field">
           <label class="label" for="record-occurred-at">发生时间</label>
           <input id="record-occurred-at" v-model="draftOccurredAt" type="datetime-local" />
-        </div>
-
-        <div class="field field-wide">
-          <label class="label" for="record-summary">摘要</label>
-          <!-- 可以从**历史摘要**里选一条填进来，选完仍可继续编辑（见 SummarySearchSelect 的文件头）。
-               候选是本账套内**本页这一种类型**用过的摘要，条数与内容都由后端按类型聚合决定 -->
-          <SummarySearchSelect
-            v-model:text="draftSummary"
-            input-id="record-summary"
-            :options="summaryOptions"
-            :placeholder="meta.summaryPlaceholder"
-          />
-          <!-- 候选取不到只是一条便利没了，摘要是自由文本、照常可以输入并提交，
-               故这条说明不占下面的 errorMessage，也不用醒目的错误色（同 loadSummaryOptions 的说明） -->
-          <p v-if="summaryError !== ''" class="tip">{{ summaryError }}</p>
         </div>
 
         <!-- 标签排在摘要之后：两者都是这笔账的描述性文字（「这笔账是什么」），而币种、两个账户、

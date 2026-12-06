@@ -140,6 +140,18 @@ export interface SummaryOption {
   usageCount: number
 }
 
+/**
+ * 某个对手方账户在最近 30 天内被用到的笔数。
+ *
+ * 由 `GET /api/entries/counterparty-usage` 聚合给出：只统计该账户作为**对手方**（来源 / 目标 /
+ * 转入账户）出现的交易，一笔交易只计一次；期初余额不参与。它是**排序依据**而不是要显示的数字，
+ * 记账表单只拿它给候选排序，界面上不出现「用了多少次」。
+ */
+export interface CounterpartyUsage {
+  accountId: number
+  usageCount: number
+}
+
 /** 一条账目明细（一行 = 一个借贷方向）。 */
 export interface Entry {
   id: number
@@ -527,6 +539,37 @@ export const useEntriesStore = defineStore('entries', () => {
     }
   }
 
+  /**
+   * 取「对手方账户使用频次」：最近 30 天内该账户作为对手方出现过的**交易笔数**。
+   *
+   * 分类与类型的收窄都落在服务端：`types` 是本页那一种类型（收入页只数收入），
+   * `categoryId` 有值时只看该分类，`null` 即不限分类——这正是「未选分类则不限分类」的口径。
+   *
+   * 本方法**只取数、不落 store 槽位**：这份结果的生命周期与触发时机全在记账表单
+   * （分类一变就要重取），放一个共享槽位只会让两个可能的调用方互相顶掉。
+   * 聚合是查询形状上的差别（`GROUP BY`），不能用 {@link query} 的一页明细在本地统计——
+   * 那样只能覆盖最近的那一页，排序会失真。
+   *
+   * @param categoryId 分类主键；`null` 表示不限分类。
+   * @param type 本页记账类型。
+   * @returns 按笔数降序的账户计数；没有记录时为空数组。
+   * @throws 未选择账套时后端返回 400；令牌失效或网络异常时抛出 `ApiError`。
+   */
+  async function loadCounterpartyUsage(
+    categoryId: number | null,
+    type: TransactionType,
+  ): Promise<CounterpartyUsage[]> {
+    const search = new URLSearchParams()
+    if (categoryId !== null) {
+      search.set('categoryId', String(categoryId))
+    }
+    search.append('types', type)
+
+    return request<CounterpartyUsage[]>(
+      `${ENTRIES_PATH}/counterparty-usage?${search.toString()}`,
+    )
+  }
+
   /** 清空结果（退出登录、账套切换时调用，避免残留上一账套的明细）。 */
   function clear(): void {
     page.value = null
@@ -566,5 +609,6 @@ export const useEntriesStore = defineStore('entries', () => {
     summaryOptionsLoading,
     loadSummaries,
     clearSummaryOptions,
+    loadCounterpartyUsage,
   }
 })

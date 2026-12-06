@@ -932,6 +932,18 @@ merging two spellings would be editing the user's books on their behalf.
 
 Failure contract: 400 without the account-set header, 401 when not signed in.
 
+###### Counterparty usage for the record form
+
+| Endpoint | Auth | Description |
+|---|---|---|
+| `GET /api/entries/counterparty-usage?types=&categoryId=` | Bearer | How many **transactions in the last 30 days** used each counterparty account, for ordering the counterparty candidates on the record form. Only the **counterparty side** counts (the entry whose direction is opposite the type's primary direction, `PrimaryDirection`); opening balances have no primary direction and are excluded. Counts are **transactions, not entry rows** — one transaction has two entries, and counting rows would double every posting. `types` is the same enum-name filter as `GET /api/entries` (repeatable, case-insensitive, an unrecognised value is a 400 on `errors.types`); the record pages pass **their own type**. `categoryId` is optional: when given, only transactions with that category count; omitted means **any category** (the "no category chosen" case). A non-positive id is a 400 on `errors.categoryId`. The window is **the server-local last 30 days** (today minus 29 days through today), converted to UTC as the half-open `[from 00:00, tomorrow 00:00)`. Accounts are the ones visible to the current user (public + the user's own personal; an admin sees the whole account set), **including contact accounts** (they are the counterparty of an income/expense) and excluding ledger accounts. Returns a bare array of `{ accountId, usageCount }` containing **only accounts with a positive count**, ordered by `usageCount` descending then `accountId` ascending |
+
+**A separate aggregation, not a parameter on `GET /api/entries`.** That query's row granularity is
+the entry and it must page (`pageSize` capped at 200), so counting on the client would cover only
+the latest page and the ordering would be wrong. The form uses the result purely as an ordering
+key: it never displays the counts, and if the request fails it silently keeps the backend order
+(a sort convenience must not look like a failed posting).
+
 ###### Updating an entry
 
 | Endpoint | Auth | Description |
@@ -1327,6 +1339,26 @@ front-end judgement that could disagree with it. It is also **independent of the
 the total-asset chart reads what the settlement subscriptions wrote, while this list and the income /
 expense chart read raw entries live, so a brand-new account set shows rows here before any settlement
 has run.
+
+##### Record form behaviour
+
+The shared form lays its fields out as **currency → primary account → category → summary →
+counterparty → amount → occurred at → tags → remark**; the edit dialog follows the same order
+without the currency field. Category and summary sit ahead of the counterparty because the chosen
+category narrows the counterparty ordering described below.
+
+After a successful posting the form **keeps the currency and the primary account** — the account
+the user just chose and just used for this posting — and clears everything else: counterparty,
+category, amount, occurred-at back to now, summary, tags and remark. This is not pre-filling: on
+open and after 【重置】 the account field is still empty; only a choice the user just made is
+retained. The balance is not retained — the candidate cache is still invalidated, so the next
+fetch shows the new balance.
+
+Counterparty candidates (source / target / transfer-in accounts) are ordered by the **last-30-day
+usage count** from `GET /api/entries/counterparty-usage`: the page's own transaction type, the
+chosen category when there is one (any category otherwise), the account appearing as the
+counterparty. Ties keep the backend order, and a failed fetch silently keeps the default order —
+the ordering never blocks a posting.
 
 ##### Recent same-type transactions on the record pages
 

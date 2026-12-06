@@ -170,6 +170,59 @@ public interface IEntryQueryService
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 按**对手方账户**聚合某个时间区间内的交易笔数，供记账表单给对手方候选排序使用。
+    /// </summary>
+    /// <param name="accountSetId">账套主键；只统计该账套内的交易。</param>
+    /// <param name="userId">当前用户主键。</param>
+    /// <param name="isAdmin">是否为系统管理员；管理员可见该账套内的全部账户。</param>
+    /// <param name="categoryId">
+    /// 分类主键；<c>null</c> 表示**不限分类**（未选分类时的口径）。
+    /// 给出时只统计交易头上 <see cref="Transaction.CategoryId"/> 等于它的交易。
+    /// </param>
+    /// <param name="types">
+    /// 交易类型集合；<c>null</c> 或空集合表示不限类型。
+    /// 记账页传的是**本页那一种类型**（收入页只数收入），与「最近 N 次同类型交易」同一口径。
+    /// </param>
+    /// <param name="fromUtc">起始时刻（UTC，**含端点**）。</param>
+    /// <param name="toUtc">结束时刻（UTC，**不含端点**）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>
+    /// 按交易笔数降序、账户主键升序的「对手方账户 → 笔数」；**只含笔数大于 0 的可见账户**。
+    /// </returns>
+    /// <remarks>
+    /// **数的是对手方那一侧**：主账户是用户记账时选定的账户（收入账户 / 支出账户 / 转出账户），
+    /// 对手方才是「这笔钱从哪来 / 到哪去」。判据用
+    /// <see cref="TransactionTypeExtensions.PrimaryDirection"/>：方向与主账户方向相反的那条明细
+    /// 所挂账户即对手方。期初余额没有主账户方向，不参与统计。
+    /// <para>
+    /// **数的是笔数不是明细行数**：一笔交易恒有借贷两条明细，数行数会把每一次记账都计成 2 次。
+    /// 实现上按账户维护交易主键集合再取大小，即使将来出现多于两条明细的交易也不会重复计数。
+    /// </para>
+    /// <para>
+    /// **只统计可见账户**：复用 <see cref="IAccountService.ListByAccountSetAsync"/>，
+    /// 含**往来账户**（收入/支出的对手方正是它），不含**账本账户**（账户服务本就不返回它）。
+    /// 他人不可见的个人账户既不计数也不出现在结果里——与明细页、摘要候选同一份可见性判据。
+    /// </para>
+    /// <para>
+    /// 时间区间是半开区间 <c>[fromUtc, toUtc)</c>，SQL 侧沿用
+    /// <see cref="LocalDay.PrefilterMargin"/> 的 ±1 秒预筛，再由 C# 精确修正边界。
+    /// 「最近 30 天」这个窗口由端点计算并传入，本服务只吃两个时刻。
+    /// </para>
+    /// <para>
+    /// 本方法**不写任何表**：它是纯读取，统计结果不落库，也不参与余额。
+    /// </para>
+    /// </remarks>
+    Task<IReadOnlyList<CounterpartyUsageCount>> ListCounterpartyUsageAsync(
+        int accountSetId,
+        int userId,
+        bool isAdmin,
+        int? categoryId,
+        IReadOnlyCollection<TransactionType>? types,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 按分类聚合某个时间区间内的**收入与支出发生额**，供首页的分类占比饼图使用。
     /// </summary>
     /// <param name="accountSetId">账套主键；只聚合该账套内的交易。</param>
@@ -381,6 +434,19 @@ public interface IEntryQueryService
 /// 数行数会让每一次记账都被计成 2 次。
 /// </param>
 public sealed record EntrySummaryOption(string Summary, DateTime LastUsedAt, int UsageCount);
+
+/// <summary>某个对手方账户在区间内被用到的笔数。</summary>
+/// <param name="AccountId">对手方账户主键（必然是当前用户可见的账户，含往来账户）。</param>
+/// <param name="UsageCount">区间内该账户作为**对手方**出现的交易笔数（不是明细行数）。</param>
+/// <remarks>
+/// 只给出计数、不给账户名：调用方（记账表单）本来就有完整的账户候选，名称由候选提供；
+/// 这里多带一份名称就是同一事实的第二个来源。
+/// <para>
+/// 结果按 <see cref="UsageCount"/> 降序、<see cref="AccountId"/> 升序排列，
+/// 保证同一份数据两次请求的次序一致。
+/// </para>
+/// </remarks>
+public sealed record CounterpartyUsageCount(int AccountId, int UsageCount);
 
 /// <summary>收入与支出的分类合计。</summary>
 /// <param name="Income">收入侧的分类合计，按金额降序。</param>

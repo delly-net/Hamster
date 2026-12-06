@@ -668,21 +668,8 @@ onMounted(async () => {
             />
           </div>
 
-          <div class="field">
-            <label class="label" for="edit-counterparty">{{ meta.counterpartyLabel }}</label>
-            <AccountSearchSelect
-              v-model:id="counterpartyAccountId"
-              v-model:text="counterpartyAccountText"
-              input-id="edit-counterparty"
-              :options="counterpartyOptions"
-              :placeholder="counterpartyPlaceholder"
-              :free-text="!isTransfer"
-            />
-            <p v-if="showLedgerHint" class="field-hint">
-              当前对手方是系统账本账户（账套之外），保持留空即可。
-            </p>
-          </div>
-
+          <!-- 字段顺序与记账表单（EntryRecordForm）一致：主账户 → 分类 → 摘要 → 对手方 → 金额 →
+               发生时间 → 标签 → 备注。两处必须同序，否则同一笔账在「记」与「改」时读起来是两种结构 -->
           <div class="field">
             <label class="label" for="edit-category">分类（可选）</label>
             <CategorySearchSelect
@@ -698,6 +685,36 @@ onMounted(async () => {
             <p v-if="showInactiveCategoryHint" class="field-hint">
               「{{ categoryText.trim() }}」是已停用的分类，不在候选里；保持这个名字保存会<strong>原样归到它上面</strong>（不会新建同名的），
               要换成别的分类请从候选中重选。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label" for="edit-summary">摘要</label>
+            <!-- 与记账表单同一控件：可手工输入，也可从**历史摘要**里选一条填进来，选完仍可继续编辑。
+                 候选按**被改这一笔的类型**取（明细页混排三种类型，本弹窗这一笔才是唯一口径） -->
+            <SummarySearchSelect
+              v-model:text="draftSummary"
+              input-id="edit-summary"
+              :options="summaryOptions"
+              :placeholder="meta.summaryPlaceholder"
+            />
+            <!-- 候选取不到只是一条便利没了，摘要照常可改可存，故不用 errorMessage 那条红色提示
+                 （与上面两句 field-hint 同一做法：把当前状况如实说明，而不是报一个错） -->
+            <p v-if="summaryError !== ''" class="field-hint">{{ summaryError }}</p>
+          </div>
+
+          <div class="field">
+            <label class="label" for="edit-counterparty">{{ meta.counterpartyLabel }}</label>
+            <AccountSearchSelect
+              v-model:id="counterpartyAccountId"
+              v-model:text="counterpartyAccountText"
+              input-id="edit-counterparty"
+              :options="counterpartyOptions"
+              :placeholder="counterpartyPlaceholder"
+              :free-text="!isTransfer"
+            />
+            <p v-if="showLedgerHint" class="field-hint">
+              当前对手方是系统账本账户（账套之外），保持留空即可。
             </p>
           </div>
 
@@ -718,21 +735,6 @@ onMounted(async () => {
           <div class="field">
             <label class="label" for="edit-occurred-at">发生时间</label>
             <input id="edit-occurred-at" v-model="draftOccurredAt" type="datetime-local" />
-          </div>
-
-          <div class="field">
-            <label class="label" for="edit-summary">摘要</label>
-            <!-- 与记账表单同一控件：可手工输入，也可从**历史摘要**里选一条填进来，选完仍可继续编辑。
-                 候选按**被改这一笔的类型**取（明细页混排三种类型，本弹窗这一笔才是唯一口径） -->
-            <SummarySearchSelect
-              v-model:text="draftSummary"
-              input-id="edit-summary"
-              :options="summaryOptions"
-              :placeholder="meta.summaryPlaceholder"
-            />
-            <!-- 候选取不到只是一条便利没了，摘要照常可改可存，故不用 errorMessage 那条红色提示
-                 （与上面两句 field-hint 同一做法：把当前状况如实说明，而不是报一个错） -->
-            <p v-if="summaryError !== ''" class="field-hint">{{ summaryError }}</p>
           </div>
 
           <!-- 标签排在摘要之后，与记账表单（EntryRecordForm）同一顺序：两者都是这笔账的描述性文字，

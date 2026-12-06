@@ -71,6 +71,16 @@ public sealed class EntryEndpoints : IEndpoint
     /// </remarks>
     private const int DEFAULT_REPORT_MONTHS = 12;
 
+    /// <summary>对手方使用频次统计的时间窗（天，闭区间计数）：截至今天，往前推共 30 天。</summary>
+    /// <remarks>
+    /// 与 <see cref="DEFAULT_REPORT_DAYS"/> 数值相同但**刻意分开**：那是日报表的默认区间，
+    /// 这是记账表单候选排序的统计窗口，两者将来可能各自调整，共用一个常量会让改动动机互相牵连。
+    /// </remarks>
+    private const int COUNTERPARTY_USAGE_DAYS = 30;
+
+    /// <summary>分类主键非法时的字段错误。</summary>
+    private static readonly string[] CATEGORY_ID_ERROR = ["分类主键须为正整数"];
+
     /// <summary>月报表允许的最长月份区间（月，闭区间计数）。</summary>
     /// <remarks>
     /// 区间按月份展开：表格一月一行、折线一月一点。36 个月（3 年）给纵向对比留出空间，
@@ -331,6 +341,86 @@ public sealed class EntryEndpoints : IEndpoint
                 "返回项的 `summary` **原样给出用户当初敲下的写法**：不做大小写折叠、也不把去空白后相同的两条合并——" +
                 "摘要是自由文本而不是字典项，合并两条写法等于替用户改了账。" +
                 "失败约定与 `GET /api/entries` 一致：未带账套 400、未登录 401。");
+
+        group.MapGet("/counterparty-usage", async (
+                int? categoryId,
+                string[]? types,
+                HttpContext context,
+                ClaimsPrincipal principal,
+                IUserService users,
+                IAccountSetService accountSets,
+                IEntryQueryService entries,
+                ILogger<EntryEndpoints> logger,
+                CancellationToken cancellationToken) =>
+            {
+                var (actor, accountSet, failure) = await ResolveContextAsync(
+                    context, principal, users, accountSets, cancellationToken);
+
+                if (failure is not null)
+                {
+                    return failure;
+                }
+
+                var errors = new Dictionary<string, string[]>();
+
+                if (categoryId is <= 0)
+                {
+                    errors["categoryId"] = CATEGORY_ID_ERROR;
+                }
+
+                // 与 /api/entries 的 types **共用同一份解析**：两处各写一遍会漂移成
+                // 「明细查询报错、候选排序却悄悄不过滤」
+                var typeFilter = ParseTypes(types, errors);
+
+                if (errors.Count > 0)
+                {
+                    return Results.ValidationProblem(errors);
+                }
+
+                // 时间窗与日报表默认区间同一读法：服务器本地今天往前 29 天 ~ 今天（闭区间共 30 天），
+                // 换算为 UTC 的半开区间 [起始日 0 点, 次日 0 点)。窗口只在这里定义一次，
+                // 服务层只吃两个时刻（同 ListDailyReportAsync 的口径）。
+                var now = DateTime.Now;
+                var timeZone = LocalDay.ResolveTimeZone(logger);
+                var fromUtc = LocalDay.StartToUtc(now.Date.AddDays(-(COUNTERPARTY_USAGE_DAYS - 1)), timeZone);
+                var toUtc = LocalDay.StartToUtc(now.Date.AddDays(1), timeZone);
+
+                var result = await entries.ListCounterpartyUsageAsync(
+                    accountSet!.Id,
+                    actor!.Id,
+                    actor.IsAdmin,
+                    categoryId,
+                    typeFilter,
+                    fromUtc,
+                    toUtc,
+                    cancellationToken);
+
+                return Results.Ok(result.Select(EntryCounterpartyUsageDto.From).ToArray());
+            })
+            .WithName("ListEntryCounterpartyUsage")
+            .WithSummary("对手方账户使用频次")
+            .WithDescription(
+                "统计当前账套内**最近 30 天**每个对手方账户被用到的交易笔数，供记账表单给对手方候选排序：" +
+                "选中的分类会收窄统计范围，选得多的账户排在前面。" +
+                "**这是一次聚合而不是 `GET /api/entries` 的一个参数**：后者的行粒度是明细且必须分页" +
+                "（`pageSize` 上限 200），本地统计只能覆盖最近那一页，排序会因此失真。" +
+                "**只数对手方那一侧**：主账户是记账时选定的账户（收入账户 / 支出账户 / 转出账户），" +
+                "对手方才是「钱从哪来 / 到哪去」——方向与交易类型的主账户方向相反的那条明细即对手方" +
+                "（`PrimaryDirection`）。期初余额没有主账户方向，不参与统计。" +
+                "**数的是笔数不是明细行数**：一笔交易恒有借贷两条明细，数行数会让每次记账都被计成 2 次。" +
+                "`types` 按**交易类型**过滤，取值与语义与 `GET /api/entries` 的 `types` **完全相同**" +
+                "（枚举名、可重复传参、大小写不敏感、未知取值 400 并在 `errors.types` 给出字段级错误）；" +
+                "记账页传的是**本页那一种类型**（收入页只数收入）。省略即不限类型。" +
+                "`categoryId` 可选：给出时只统计交易头上该分类的交易；省略即**不限分类**" +
+                "（未选择分类时的口径）。非正整数返回 400 并在 `errors.categoryId` 说明。" +
+                "**账户范围是当前用户可见的账户**（公共账户 + 本人个人账户；管理员可见账套内全部），" +
+                "**含往来账户**（收入/支出的对手方正是它），不含账本账户（账户服务本就不返回它）；" +
+                "他人不可见的个人账户既不计数、也不出现在结果里。" +
+                "时间窗为**服务器本地今天往前 29 天 ~ 今天**（共 30 天），按服务器本地时区换算为 UTC 的" +
+                "半开区间 `[起始日 00:00, 次日 00:00)`。" +
+                "返回一个裸数组 `{ accountId, usageCount }`，**只含笔数大于 0 的账户**，" +
+                "按 `usageCount` 降序、`accountId` 升序排列（同一份数据两次请求的次序一致）。" +
+                "失败约定与 `GET /api/entries` 一致：未带账套 400、未登录 401、无权访问账套 403。");
 
         group.MapGet("/category-totals", async (
                 string? month,
@@ -1169,6 +1259,23 @@ public sealed record EntrySummaryOptionDto(string Summary, DateTime LastUsedAt, 
         option.Summary,
         DateTime.SpecifyKind(option.LastUsedAt, DateTimeKind.Utc),
         option.UsageCount);
+}
+
+/// <summary>某个对手方账户被用到的笔数（对外暴露）。</summary>
+/// <param name="AccountId">对手方账户主键（必然是当前用户可见的账户）。</param>
+/// <param name="UsageCount">最近 30 天内该账户作为**对手方**出现的交易笔数（不是明细行数）。</param>
+/// <remarks>
+/// 不带账户名：调用方（记账表单）手上就有完整候选，名称由候选提供；
+/// 多带一份名称就是同一事实的第二个来源。不带时间窗字段：窗口是端点的固定口径（最近 30 天），
+/// 调用方不需要、也不应该据此自行再筛一次。
+/// </remarks>
+public sealed record EntryCounterpartyUsageDto(int AccountId, int UsageCount)
+{
+    /// <summary>由服务层的统计结果构造 DTO。</summary>
+    /// <param name="item">服务层给出的「账户 → 笔数」。</param>
+    /// <returns>对外 DTO。</returns>
+    public static EntryCounterpartyUsageDto From(CounterpartyUsageCount item) =>
+        new(item.AccountId, item.UsageCount);
 }
 
 /// <summary>收入与支出的分类合计（对外暴露）。</summary>

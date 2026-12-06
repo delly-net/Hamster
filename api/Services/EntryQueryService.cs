@@ -250,6 +250,106 @@ public sealed class EntryQueryService(ISqlSugarClient db, IAccountService accoun
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<CounterpartyUsageCount>> ListCounterpartyUsageAsync(
+        int accountSetId,
+        int userId,
+        bool isAdmin,
+        int? categoryId,
+        IReadOnlyCollection<TransactionType>? types,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        // 与 QueryAsync / ListSummariesAsync 共用同一份可见账户判据：只有「用户看得见的账户」
+        // 才可能成为候选，才值得统计。含往来账户（收支的对手方正是它），不含账本账户。
+        var (visibleNames, _) = await ResolveVisibleAccountsAsync(
+            accountSetId,
+            userId,
+            isAdmin,
+            cancellationToken);
+
+        if (visibleNames.Count == 0)
+        {
+            return [];
+        }
+
+        var typeFilter = types is null || types.Count == 0
+            ? []
+            : types.Distinct().ToArray();
+
+        // 条件先落成非空局部变量再进表达式树：SqlSugar 对可空主键的比较不如对 int 的直接相等可靠
+        var hasCategory = categoryId is not null;
+        var categoryValue = categoryId ?? 0;
+
+        // SQL 侧向两侧各放宽一秒做预筛，精确边界判定留在下面（理由见 LocalDay.PrefilterMargin）
+        var prefilterFloor = fromUtc - LocalDay.PrefilterMargin;
+        var prefilterCeiling = toUtc + LocalDay.PrefilterMargin;
+
+        var rows = await db.Queryable<TransactionEntry>()
+            .LeftJoin<Transaction>((entry, tx) => entry.TransactionId == tx.Id)
+            .Where((entry, tx) => tx.AccountSetId == accountSetId)
+            .Where((entry, tx) => tx.OccurredAt >= prefilterFloor && tx.OccurredAt < prefilterCeiling)
+            .WhereIF(typeFilter.Length > 0, (entry, tx) => typeFilter.Contains(tx.Type))
+            .WhereIF(hasCategory, (entry, tx) => tx.CategoryId == categoryValue)
+            .Select((entry, tx) => new CounterpartyUsageRow
+            {
+                TransactionId = tx.Id,
+                Type = tx.Type,
+                AccountId = entry.AccountId,
+                Direction = entry.Direction,
+                OccurredAt = tx.OccurredAt,
+            })
+            .ToListAsync(cancellationToken);
+
+        // 按账户收集**交易主键**而不是直接累加行数：一笔交易恒有借贷两条明细，
+        // 数行数会把每一次记账都计成 2 次。用集合去重后取大小，才符合「笔数」的口径。
+        var transactionIdsByAccount = new Dictionary<int, HashSet<int>>();
+        foreach (var row in rows)
+        {
+            // 预筛多取回的两段窗：用真正的 DateTime 再判一次，只保留确实落在半开区间内的行
+            if (row.OccurredAt < fromUtc || row.OccurredAt >= toUtc)
+            {
+                continue;
+            }
+
+            // 期初余额没有「主账户」这一概念（PrimaryDirection 返回 null），不参与对手方统计
+            if (row.Type.PrimaryDirection() is not { } primaryDirection)
+            {
+                continue;
+            }
+
+            // 只数对手方那一侧：主账户那一行是「我把钱记到哪个账户」，与「钱从哪来」无关
+            if (row.Direction == primaryDirection)
+            {
+                continue;
+            }
+
+            // 他人不可见的个人账户不会成为候选，统计它既无用也不该外泄其存在
+            if (!visibleNames.ContainsKey(row.AccountId))
+            {
+                continue;
+            }
+
+            if (!transactionIdsByAccount.TryGetValue(row.AccountId, out var transactionIds))
+            {
+                transactionIds = [];
+                transactionIdsByAccount[row.AccountId] = transactionIds;
+            }
+
+            transactionIds.Add(row.TransactionId);
+        }
+
+        return
+        [
+            .. transactionIdsByAccount
+                .Select(pair => new CounterpartyUsageCount(pair.Key, pair.Value.Count))
+                // 笔数降序；笔数相同按账户主键升序，保证同一份数据两次请求的次序一致
+                .OrderByDescending(item => item.UsageCount)
+                .ThenBy(item => item.AccountId),
+        ];
+    }
+
+    /// <inheritdoc />
     public async Task<EntryCategoryTotals> ListCategoryTotalsAsync(
         int accountSetId,
         int userId,
@@ -1357,6 +1457,32 @@ public sealed class EntryQueryService(ISqlSugarClient db, IAccountService accoun
 
         /// <summary>该摘要被用过的**笔数**（不是明细行数）。</summary>
         public int UsageCount { get; set; }
+    }
+
+    /// <summary>
+    /// 对手方使用频次统计的候选行投影。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="EntryRow"/> 同为**可写属性的类**而非位置记录：SqlSugar 的 <c>Select</c>
+    /// 靠属性赋值而非构造参数映射。投影保留方向与类型，是为了在内存里按
+    /// <see cref="TransactionTypeExtensions.PrimaryDirection"/> 判出哪一行才是对手方。
+    /// </remarks>
+    private sealed class CounterpartyUsageRow
+    {
+        /// <summary>所属交易主键（按账户去重用）。</summary>
+        public int TransactionId { get; set; }
+
+        /// <summary>交易类型。</summary>
+        public TransactionType Type { get; set; }
+
+        /// <summary>该条明细挂靠的账户主键。</summary>
+        public int AccountId { get; set; }
+
+        /// <summary>借贷方向。</summary>
+        public EntryDirection Direction { get; set; }
+
+        /// <summary>业务发生时间（UTC），用于精确修正预筛边界。</summary>
+        public DateTime OccurredAt { get; set; }
     }
 
     /// <summary>
