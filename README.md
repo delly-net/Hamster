@@ -1351,8 +1351,11 @@ After a successful posting the form **keeps the currency and the primary account
 the user just chose and just used for this posting — and clears everything else: counterparty,
 category, amount, occurred-at back to now, summary, tags and remark. This is not pre-filling: on
 open and after 【重置】 the account field is still empty; only a choice the user just made is
-retained. The balance is not retained — the candidate cache is still invalidated, so the next
-fetch shows the new balance.
+retained. The balance line stays visible: the account candidates are **refreshed in place** by a
+fresh `GET /api/accounts` without being cleared first, so the retained primary account keeps
+matching a candidate and its “current balance” row updates to the new figure once the response
+lands. Only if that refresh fails is the account cache cleared, with the next focus-triggered
+reload restoring it.
 
 Counterparty candidates (source / target / transfer-in accounts) are ordered by the **last-30-day
 usage count** from `GET /api/entries/counterparty-usage`: the page's own transaction type, the

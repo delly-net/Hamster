@@ -35,11 +35,13 @@
  *   而分类是「有主键就不传名字」的二选一）。同样与币种无关、不区分收入/支出/转账。
  *
  * 候选数据（账户、分类、标签与摘要）的生命周期与本表单的字段是两件事：字段在复位时清空
- * （提交成功后保留币种与主账户，见 `resetFieldsAfterSubmit`），而**候选缓存
- * 在提交成功后作废**——一笔交易会改变账户余额、还可能按名新建往来账户、分类与标签，留着旧候选就是拿
- * 记账前的数回答「这笔钱从哪出」；摘要候选同理：刚记下的那句话大概率还没进候选，留着旧的那一份
- * 就是拿记账前的写法回答「上次是怎么写的」。作废后不立即重拉，由下一次需要候选时补上（见 `onFormFocusIn`）；
- * 币种缓存不参与，理由见 `loadMutableDictionaries`。
+ * （提交成功后保留币种与主账户，见 `resetFieldsAfterSubmit`），而**候选缓存**在提交成功后处理：
+ * 账户候选**原地刷新**（`refreshAccountsAfterSubmit`）——不先清空，保留的主账户仍命中候选，
+ * 「当前余额」行全程显示并在响应后更新为新值；分类、标签与摘要候选作废——一笔交易还可能按名
+ * 新建往来账户、分类与标签，留着旧候选就是拿记账前的数回答「这笔钱从哪出」；摘要候选同理：
+ * 刚记下的那句话大概率还没进候选，留着旧的那一份就是拿记账前的写法回答「上次是怎么写的」。
+ * 作废后不立即重拉，由下一次需要候选时补上（见 `onFormFocusIn`）；币种缓存不参与，理由见
+ * `loadMutableDictionaries`。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
@@ -92,9 +94,9 @@ const DATE_TIME_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/
 const CATEGORY_NAME_MAX_LENGTH = 32
 
 /**
- * 候选处于「已被提交清空、尚未补拉」的空窗时，两个账户字段的占位文案。
+ * 账户候选处于「提交后原地刷新失败、已被清空、尚未补拉」的空窗时，两个账户字段的占位文案。
  *
- * 空窗里候选为空**不等于**「没有可用账户」——账户好端端地在库里，只是这份缓存刚被作废。
+ * 空窗里候选为空**不等于**「没有可用账户」——账户好端端地在库里，只是刷新失败后这份缓存被清空。
  * 沿用「当前币种下没有可用账户」会在界面上说一句不实的话，而用户对着这一行字无从分辨
  * （同 #57 的分界：`Hidden` 是**权限**结论，不是「我不呈现它」）。
  */
@@ -113,13 +115,24 @@ const errorMessage = ref('')
 const notice = ref('')
 
 /**
- * 账户、分类与标签的候选缓存是否已被「提交成功」清空、尚未补拉。
+ * 分类、标签与摘要的候选缓存是否已被「提交成功」清空、尚未补拉。
  *
- * **清空与补拉分成两步是刻意的**：清空是「不留旧值」的动作（提交一笔账之后这两份字典必定陈旧，
- * 见 `clearOptionCaches`），补拉则发生在**下一次需要候选**的时候（见 `onFormFocusIn`），
- * 不塞进这笔提交里。空窗期由上面的两个占位常量如实表达。
+ * **账户不在此列**：账户候选改为提交后**原地刷新**（见 `refreshAccountsAfterSubmit`）——若在这里
+ * 清空，保留下来的主账户在 `AccountSearchSelect` 的候选里找不到，「当前余额」行会随之消失。
+ * 分类 / 标签 / 摘要仍按「清空与补拉分成两步」：清空是「不留旧值」的动作（见 `clearOptionCaches`），
+ * 补拉发生在**下一次需要候选**的时候（见 `onFormFocusIn`），不塞进这笔提交里。
+ * 空窗期由上面的占位常量如实表达。
  */
 const optionsCleared = ref(false)
+
+/**
+ * 账户候选是否因「提交后原地刷新失败」而被清空、尚未补拉。
+ *
+ * 与 {@link optionsCleared} **分开表达是刻意的**：提交成功后分类 / 标签 / 摘要确实处于待补拉状态，
+ * 但账户候选通常是**已刷新**的（只在前一步失败时才被清空）。两者混用会让账户占位在已刷新成功时
+ * 仍说「正在加载账户…」——那又是一句不实的话。只有账户真正为空、等待补拉时它才为真。
+ */
+const accountsCleared = ref(false)
 
 /** 补拉是否在途：`focusin` 可能连发，用它挡住重复请求。 */
 const optionsReloading = ref(false)
@@ -312,9 +325,9 @@ const tagPlaceholder = computed(() =>
       : '可留空，或输入新标签名',
 )
 
-/** 主账户字段的提示文案；空窗分支的理由同 {@link categoryPlaceholder}。 */
+/** 主账户字段的提示文案；空窗分支看**账户专用**标记的理由见 {@link accountsCleared}。 */
 const primaryPlaceholder = computed(() =>
-  optionsCleared.value
+  accountsCleared.value
     ? ACCOUNTS_RELOADING_PLACEHOLDER
     : primaryAccountOptions.value.length === 0
       ? `当前币种下没有可用账户`
@@ -325,10 +338,10 @@ const primaryPlaceholder = computed(() =>
  * 对手方账户字段的提示文案。
  *
  * 转账下不再是「可留空」——两个真实账户之间才有转账，没有「账套之外」这一说。
- * 空窗分支（理由同 {@link primaryPlaceholder}）对三种记账类型一视同仁，故写在最外层。
+ * 空窗分支（看账户专用标记，理由见 {@link accountsCleared}）对三种记账类型一视同仁，故写在最外层。
  */
 const counterpartyPlaceholder = computed(() => {
-  if (optionsCleared.value) {
+  if (accountsCleared.value) {
     return ACCOUNTS_RELOADING_PLACEHOLDER
   }
 
@@ -414,7 +427,8 @@ function parseAmount(raw: unknown): number | null {
  * 后端还会多出一个本账套的往来账户；分类与标签同样可能被后端按名自动创建。单独抽出来是因为它
  * 有两个触发时机、语义并不相同：
  * 1. 进入记账页 / 切换账套——连同币种一起拉齐（见 {@link loadOptions}）；
- * 2. 提交记账成功后这三份缓存已被清空，下一次需要候选时补拉（见 {@link onFormFocusIn}）。
+ * 2. 提交记账成功后分类 / 标签已被清空（账户通常在原地刷新中，只有刷新失败才被清空，见
+ *    {@link refreshAccountsAfterSubmit}），下一次需要候选时补拉（见 {@link onFormFocusIn}）。
  * 两处若各写一份清单，迟早漂移成「补拉了账户、忘了标签」。
  *
  * **刻意不含币种**：它是全局字典，记账不会新建它；且它是账户候选的筛选前提（换币种要清空账户选择），
@@ -435,6 +449,8 @@ async function loadOptions(): Promise<boolean> {
   try {
     // 并发拉取：三者互不依赖（账户的币种过滤在前端做），串行只是白白多等几次往返
     await Promise.all([currenciesStore.loadActive(), loadMutableDictionaries()])
+    // 账户候选刚整体取回，提交后刷新失败留下的「待补拉」标记随之清掉（进页面 / 切换账套都走这里）
+    accountsCleared.value = false
     return true
   } catch (error) {
     errorMessage.value =
@@ -485,8 +501,8 @@ function resetFields(): void {
  *
  * **这不是「预填默认账户」**：#55 反对的是系统在用户没选过的情况下挑一个账户，而这里保留的
  * 是用户刚刚亲手选定、且刚刚据以记下这一笔的那个账户。连续记账时下一笔多半仍记到同一账户，
- * 每笔重选一次只是多一步；余额会随候选缓存作废后的补拉而更新（见 `clearOptionCaches` 与
- * `onFormFocusIn`），保留的只是「记到哪」，不是记账前的旧余额。
+ * 每笔重选一次只是多一步；余额会随提交后的**账户候选原地刷新**而更新（见
+ * `refreshAccountsAfterSubmit`），保留的只是「记到哪」，不是记账前的旧余额。
  *
  * **币种一并保留**：账户候选按币种筛选，只留账户、把币种退回默认，会让保留的账户落到
  * 另一种币种的候选之外，输入框里的名字与候选项当场对不上。
@@ -506,22 +522,26 @@ function resetFieldsAfterSubmit(): void {
 }
 
 /**
- * 作废账户、分类、标签与**摘要**的候选缓存。
+ * 作废分类、标签与**摘要**的候选缓存。
  *
  * 记账成功后调用（**失败路径一律不调**：账没记下，缓存就不陈旧）。三个 store 的 `clear()`
  * 原本只有「退出登录 / 账套失效」一个调用方，此处是第二个，两处说的是同一件事——手上这份列表
  * 已不再是事实。
  *
- * **摘要候选同在此列**，理由与那三份字典同源：刚记下的那句话多半还没进候选，
- * 留着旧的那一份就是拿记账前的写法回答「上次是怎么写的」。它与那三份的差别只在存放位置
+ * **账户刻意不在此列**：清空账户会让保留下来的主账户在 `AccountSearchSelect` 的候选里找不到，
+ * 「当前余额」行随之消失；而本次要求它保持显示并更新。账户改由
+ * {@link refreshAccountsAfterSubmit} **原地刷新**（不先清空，新列表整体替换旧列表），只有刷新
+ * 失败时才回落到这里的清空语义。
+ *
+ * **摘要候选同在此列**，理由与那两份字典同源：刚记下的那句话多半还没进候选，
+ * 留着旧的那一份就是拿记账前的写法回答「上次是怎么写的」。它与那两份的差别只在存放位置
  * （明细 store 的槽而不是字典 store），故在此一并作废、由 `onFormFocusIn` 一并补拉
- * ——两处各写一份清单，迟早漂移成「补拉了账户、忘了摘要」。
+ * ——两处各写一份清单，迟早漂移成「补拉了分类与标签、忘了摘要」。
  *
  * 清空之后不在这里重拉：取回推迟到下一次需要候选时（{@link onFormFocusIn}）。选中项本身由
  * {@link resetFields} 清掉，故留在这里的只有「候选数据的来源」这一层。
  */
 function clearOptionCaches(): void {
-  accountsStore.clear()
   categoriesStore.clear()
   tagsStore.clear()
   entriesStore.clearSummaryOptions()
@@ -530,7 +550,47 @@ function clearOptionCaches(): void {
 }
 
 /**
- * 表单内任意控件获得焦点：若候选缓存已被提交清空，补拉一次。
+ * 提交成功后原地刷新账户候选，让保留下来的主账户显示更新后的余额。
+ *
+ * **不先 `clear()`**：`AccountSearchSelect` 的「当前余额」行只在选中的 id 命中候选时渲染
+ * （`selectedAccount = options.find(...)`）。清空候选等于把这一行藏起来，而提交后主账户与币种
+ * 刻意保留，余额正是接下来填金额时要看的东西。`accountsStore.list(false)` 用新列表**整体替换**
+ * 旧列表，候选全程非空，响应回来即显示新余额。
+ *
+ * **不 await**：它挂在 `submit()` 的成功分支里，但只是后台补数；成功回执不该等一次账户列表。
+ * 余额只来自服务端（`RecordedTransaction` 不含余额，余额是明细的有符号汇总），故除了重新取
+ * `GET /api/accounts` 没有别的做法。
+ *
+ * **失败才回落到 #59 的清空语义**：清空候选、把 {@link accountsCleared} 置真，由下一次聚焦经
+ * `onFormFocusIn` 补拉；说明进 `cacheNote`，不推翻「账已记下」这条成功提示。
+ * 本函数**自行吞掉异常**——抛出去会被 `submit()` 捕获成「记账失败」，而账其实已经记下了。
+ *
+ * **竞态**：本请求在途时，聚焦补拉或切换账套可能已经成功替换了列表。此时本请求再失败，
+ * 不得把那份**更新的**数据清掉——按引用判断列表是否已被替换，只有它还是发起时那一份才清空。
+ */
+async function refreshAccountsAfterSubmit(): Promise<void> {
+  const before = accountsStore.accounts
+  try {
+    await accountsStore.list(false)
+    accountsCleared.value = false
+  } catch (error) {
+    // 列表已被另一次成功请求替换，保留那份新数据；不要用一次更早的失败把它清掉
+    if (accountsStore.accounts !== before) {
+      return
+    }
+
+    accountsStore.clear()
+    accountsCleared.value = true
+    const reason = error instanceof ApiError ? error.message : '网络异常'
+    cacheNote.value = `（账户余额刷新失败：${reason}，下次聚焦表单时会重试）`
+  }
+}
+
+/**
+ * 表单内任意控件获得焦点：若候选缓存处于「已被提交清空、尚未补拉」的状态，补拉一次。
+ *
+ * 触发判据有两份：分类 / 标签 / 摘要看 {@link optionsCleared}；账户看 {@link accountsCleared}
+ * ——后者只在提交后的账户原地刷新失败时才为真，正常提交后账户候选是新的、无需再拉。
  *
  * 挂 `<form>` 上的 `focusin`（会冒泡）而不是给 `AccountSearchSelect` 加一个 emit——
  * 子组件不认识「缓存」这回事，它的契约只有「按关键词筛选候选」（#49），
@@ -540,10 +600,10 @@ function clearOptionCaches(): void {
  * 用户将在本页无法接着记下一笔。清空是「不留旧值」，不是「本页不再记账」。
  *
  * **失败不推翻成功提示**：账已经记下了，那是既成事实；说明只进 {@link cacheNote}。
- * `optionsCleared` 保持为真，使下一次聚焦可以重试。
+ * 两个「待补拉」标记保持为真，使下一次聚焦可以重试。
  */
 async function onFormFocusIn(): Promise<void> {
-  if (!optionsCleared.value || optionsReloading.value) {
+  if ((!optionsCleared.value && !accountsCleared.value) || optionsReloading.value) {
     return
   }
 
@@ -553,6 +613,7 @@ async function onFormFocusIn(): Promise<void> {
     // 它**自行吞掉异常**（失败只进 `summaryError`），故不影响下面这一句对三份字典成败的判断
     await Promise.all([loadMutableDictionaries(), loadSummaryOptions()])
     optionsCleared.value = false
+    accountsCleared.value = false
     cacheNote.value = ''
   } catch (error) {
     const reason = error instanceof ApiError ? error.message : '网络异常'
@@ -788,11 +849,14 @@ async function submit(): Promise<void> {
 
     // 记账后清空并可立即接着记下一笔：金额与摘要是逐笔的，沿用上一笔只会导致误提交。
     // 币种与主账户保留（见 `resetFieldsAfterSubmit`）：下一笔多半仍记到同一账户，
-    // 而余额会随下面的候选缓存作废 + 补拉而更新，保留的不是记账前的旧余额
+    // 而余额会随下面的账户候选原地刷新而更新，保留的不是记账前的旧余额
     resetFieldsAfterSubmit()
-    // 账户与分类的候选缓存一并作废：后端可能刚按名新建了往来账户/分类，各账户余额也必定已变，
-    // 而候选行右侧显示的就是那个余额（见 `clearOptionCaches` 与 `onFormFocusIn`）
+    // 分类 / 标签 / 摘要候选作废，等下一次聚焦补拉；账户**不在这里清空**——清空会让保留的
+    // 主账户在候选里找不到、「当前余额」行消失。账户改为原地刷新（见 `refreshAccountsAfterSubmit`），
+    // 响应回来即显示新余额；后端也可能刚按名新建了往来账户，一并由这次刷新带回
     clearOptionCaches()
+    // 后台刷新账户候选：保持主账户的余额行可见并更新为新值。失败不清空成功提示，只进 cacheNote
+    void refreshAccountsAfterSubmit()
     // 刚记下的这一笔也改变了对手方的使用频次（分类已复位为「未选」，即不限分类），重取一次。
     // 失败静默回落默认序，不影响下一笔记账
     void loadCounterpartyUsage()
