@@ -350,6 +350,73 @@ public sealed class EntryQueryService(ISqlSugarClient db, IAccountService accoun
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<CategoryUsageCount>> ListCategoryUsageAsync(
+        int accountSetId,
+        IReadOnlyCollection<TransactionType>? types,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var typeFilter = types is null || types.Count == 0
+            ? []
+            : types.Distinct().ToArray();
+
+        // SQL 侧向两侧各放宽一秒做预筛，精确边界判定留在下面（理由见 LocalDay.PrefilterMargin）
+        var prefilterFloor = fromUtc - LocalDay.PrefilterMargin;
+        var prefilterCeiling = toUtc + LocalDay.PrefilterMargin;
+
+        // 查**交易头**而不是明细：分类就挂在交易头上，一笔交易只该计一次；联表明细会把
+        // 一笔交易数成两条（借贷各一行），与实际「记录数」的口径不符。
+        // 分类为空的交易不在 SQL 里排除，而在下面连同窗口边界一起在内存里判掉：
+        // 可空列的 `!= null` 在 SqlSugar 的表达式树里翻译行为不如 int 比较确定，
+        // 而这里要的是严格正确，不是少读几行。
+        var rows = await db.Queryable<Transaction>()
+            .Where(tx => tx.AccountSetId == accountSetId)
+            .Where(tx => tx.OccurredAt >= prefilterFloor && tx.OccurredAt < prefilterCeiling)
+            .WhereIF(typeFilter.Length > 0, tx => typeFilter.Contains(tx.Type))
+            .Select(tx => new CategoryUsageRow
+            {
+                Type = tx.Type,
+                CategoryId = tx.CategoryId,
+                OccurredAt = tx.OccurredAt,
+            })
+            .ToListAsync(cancellationToken);
+
+        var counts = new Dictionary<int, int>();
+        foreach (var row in rows)
+        {
+            // 预筛多取回的两段窗：用真正的 DateTime 再判一次，只保留确实落在半开区间内的行
+            if (row.OccurredAt < fromUtc || row.OccurredAt >= toUtc)
+            {
+                continue;
+            }
+
+            // 未分类没有对应候选，不参与排序
+            if (row.CategoryId is not { } categoryId)
+            {
+                continue;
+            }
+
+            // 期初余额不是用户记的账（PrimaryDirection 返回 null），不参与统计
+            if (row.Type.PrimaryDirection() is null)
+            {
+                continue;
+            }
+
+            counts[categoryId] = counts.GetValueOrDefault(categoryId) + 1;
+        }
+
+        return
+        [
+            .. counts
+                .Select(pair => new CategoryUsageCount(pair.Key, pair.Value))
+                // 笔数降序；笔数相同按分类主键升序，保证同一份数据两次请求的次序一致
+                .OrderByDescending(item => item.UsageCount)
+                .ThenBy(item => item.CategoryId),
+        ];
+    }
+
+    /// <inheritdoc />
     public async Task<EntryCategoryTotals> ListCategoryTotalsAsync(
         int accountSetId,
         int userId,
@@ -1480,6 +1547,26 @@ public sealed class EntryQueryService(ISqlSugarClient db, IAccountService accoun
 
         /// <summary>借贷方向。</summary>
         public EntryDirection Direction { get; set; }
+
+        /// <summary>业务发生时间（UTC），用于精确修正预筛边界。</summary>
+        public DateTime OccurredAt { get; set; }
+    }
+
+    /// <summary>
+    /// 分类使用频次统计的候选行投影。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="EntryRow"/> 同为**可写属性的类**而非位置记录：SqlSugar 的 <c>Select</c>
+    /// 靠属性赋值而非构造参数映射。投影保留类型，是为了在内存里排除期初余额
+    /// （<see cref="TransactionTypeExtensions.PrimaryDirection"/> 为 <c>null</c>）。
+    /// </remarks>
+    private sealed class CategoryUsageRow
+    {
+        /// <summary>交易类型。</summary>
+        public TransactionType Type { get; set; }
+
+        /// <summary>交易分类主键；未分类时为 <c>null</c>。</summary>
+        public int? CategoryId { get; set; }
 
         /// <summary>业务发生时间（UTC），用于精确修正预筛边界。</summary>
         public DateTime OccurredAt { get; set; }

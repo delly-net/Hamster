@@ -223,6 +223,48 @@ public interface IEntryQueryService
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 按**分类**聚合某个时间区间内的交易笔数，供记账表单给分类候选排序使用。
+    /// </summary>
+    /// <param name="accountSetId">账套主键；只统计该账套内的交易。</param>
+    /// <param name="types">
+    /// 交易类型集合；<c>null</c> 或空集合表示不限类型（防御）。
+    /// 记账页与改账弹窗传的是**本页 / 本笔那一种类型**，故收入页只数收入、支出页只数支出。
+    /// </param>
+    /// <param name="fromUtc">起始时刻（UTC，**含端点**）。</param>
+    /// <param name="toUtc">结束时刻（UTC，**不含端点**）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>
+    /// 按交易笔数降序、分类主键升序的「分类 → 笔数」；**只含笔数大于 0 的分类**。
+    /// </returns>
+    /// <remarks>
+    /// **统计是账套级的，不按当前用户可见账户收窄**：分类是账套内所有成员共用的字典，
+    /// 与「标签使用次数」同一口径；分类本身也没有可见性维度。故本方法不需要用户参数。
+    /// <para>
+    /// **数的是交易笔数**：分类挂在交易头上（<see cref="Transaction.CategoryId"/>），
+    /// 一笔交易只有一个分类，按交易计数即可，不存在明细行数翻倍的问题。
+    /// </para>
+    /// <para>
+    /// **只统计可由用户记账的类型**：期初余额（<see cref="TransactionTypeExtensions.PrimaryDirection"/>
+    /// 返回 <c>null</c>）不是用户记的账，不参与统计。未分类（<see cref="Transaction.CategoryId"/>
+    /// 为 <c>null</c>）没有对应候选，也不在结果里。
+    /// </para>
+    /// <para>
+    /// 时间区间是半开区间 <c>[fromUtc, toUtc)</c>，SQL 侧沿用
+    /// <see cref="LocalDay.PrefilterMargin"/> 的 ±1 秒预筛，再由 C# 精确修正边界。
+    /// 「最近 30 天」这个窗口由端点计算并传入，本服务只吃两个时刻。
+    /// </para>
+    /// <para>
+    /// 本方法**不写任何表**：它是纯读取，统计结果不落库，也不参与余额。
+    /// </para>
+    /// </remarks>
+    Task<IReadOnlyList<CategoryUsageCount>> ListCategoryUsageAsync(
+        int accountSetId,
+        IReadOnlyCollection<TransactionType>? types,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 按分类聚合某个时间区间内的**收入与支出发生额**，供首页的分类占比饼图使用。
     /// </summary>
     /// <param name="accountSetId">账套主键；只聚合该账套内的交易。</param>
@@ -447,6 +489,19 @@ public sealed record EntrySummaryOption(string Summary, DateTime LastUsedAt, int
 /// </para>
 /// </remarks>
 public sealed record CounterpartyUsageCount(int AccountId, int UsageCount);
+
+/// <summary>某个分类在区间内被用到的交易笔数。</summary>
+/// <param name="CategoryId">分类主键（必然是交易头上实际挂着的分类）。</param>
+/// <param name="UsageCount">区间内该分类在指定交易类型下出现的交易笔数。</param>
+/// <remarks>
+/// 只给出计数、不给分类名：调用方（记账表单与改账弹窗）本来就有完整的分类候选，名称由候选提供；
+/// 这里多带一份名称就是同一事实的第二个来源。
+/// <para>
+/// 结果按 <see cref="UsageCount"/> 降序、<see cref="CategoryId"/> 升序排列，
+/// 保证同一份数据两次请求的次序一致；前端等值项据此保持原序。
+/// </para>
+/// </remarks>
+public sealed record CategoryUsageCount(int CategoryId, int UsageCount);
 
 /// <summary>收入与支出的分类合计。</summary>
 /// <param name="Income">收入侧的分类合计，按金额降序。</param>

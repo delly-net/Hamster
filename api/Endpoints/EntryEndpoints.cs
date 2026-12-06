@@ -78,6 +78,13 @@ public sealed class EntryEndpoints : IEndpoint
     /// </remarks>
     private const int COUNTERPARTY_USAGE_DAYS = 30;
 
+    /// <summary>分类使用频次统计的时间窗（天，闭区间计数）：截至今天，往前推共 30 天。</summary>
+    /// <remarks>
+    /// 与 <see cref="COUNTERPARTY_USAGE_DAYS"/> 数值相同但**刻意分开**：两者都是候选排序的统计窗口，
+    /// 但一个数对手方、一个数分类，将来可能各自调整；共用一个常量会让改动动机互相牵连。
+    /// </remarks>
+    private const int CATEGORY_USAGE_DAYS = 30;
+
     /// <summary>分类主键非法时的字段错误。</summary>
     private static readonly string[] CATEGORY_ID_ERROR = ["分类主键须为正整数"];
 
@@ -420,6 +427,72 @@ public sealed class EntryEndpoints : IEndpoint
                 "半开区间 `[起始日 00:00, 次日 00:00)`。" +
                 "返回一个裸数组 `{ accountId, usageCount }`，**只含笔数大于 0 的账户**，" +
                 "按 `usageCount` 降序、`accountId` 升序排列（同一份数据两次请求的次序一致）。" +
+                "失败约定与 `GET /api/entries` 一致：未带账套 400、未登录 401、无权访问账套 403。");
+
+        group.MapGet("/category-usage", async (
+                string[]? types,
+                HttpContext context,
+                ClaimsPrincipal principal,
+                IUserService users,
+                IAccountSetService accountSets,
+                IEntryQueryService entries,
+                ILogger<EntryEndpoints> logger,
+                CancellationToken cancellationToken) =>
+            {
+                var (_, accountSet, failure) = await ResolveContextAsync(
+                    context, principal, users, accountSets, cancellationToken);
+
+                if (failure is not null)
+                {
+                    return failure;
+                }
+
+                var errors = new Dictionary<string, string[]>();
+
+                // 与 /api/entries、对手方频次**共用同一份解析**：三处各写一遍会漂移成
+                // 「明细查询报错、候选排序却悄悄不过滤」
+                var typeFilter = ParseTypes(types, errors);
+
+                if (errors.Count > 0)
+                {
+                    return Results.ValidationProblem(errors);
+                }
+
+                // 时间窗与对手方频次同一读法：服务器本地今天往前 29 天 ~ 今天（闭区间共 30 天），
+                // 换算为 UTC 的半开区间 [起始日 0 点, 次日 0 点)。窗口只在这里定义一次，
+                // 服务层只吃两个时刻。
+                var now = DateTime.Now;
+                var timeZone = LocalDay.ResolveTimeZone(logger);
+                var fromUtc = LocalDay.StartToUtc(now.Date.AddDays(-(CATEGORY_USAGE_DAYS - 1)), timeZone);
+                var toUtc = LocalDay.StartToUtc(now.Date.AddDays(1), timeZone);
+
+                var result = await entries.ListCategoryUsageAsync(
+                    accountSet!.Id,
+                    typeFilter,
+                    fromUtc,
+                    toUtc,
+                    cancellationToken);
+
+                return Results.Ok(result.Select(EntryCategoryUsageDto.From).ToArray());
+            })
+            .WithName("ListEntryCategoryUsage")
+            .WithSummary("分类使用频次")
+            .WithDescription(
+                "统计当前账套内**最近 30 天**每个分类被用到的交易笔数，供记账表单与改账弹窗给分类候选排序：" +
+                "用得多的分类排在前面。" +
+                "**这是一次聚合而不是 `GET /api/entries` 的一个参数**：后者的行粒度是明细且必须分页" +
+                "（`pageSize` 上限 200），本地统计只能覆盖最近那一页，排序会因此失真。" +
+                "**数的是交易笔数**：分类挂在交易头上，一笔交易只有一个分类；不是明细行数。" +
+                "**统计是账套级的**：分类是账套内所有成员共用的字典（与标签使用次数同一口径），" +
+                "不按当前用户可见账户收窄，也不把他人个人账户上的交易排除在外。" +
+                "期初余额不是用户记的账，不参与统计；未分类（`categoryId` 为空）没有对应候选，也不在结果里。" +
+                "`types` 按**交易类型**过滤，取值与语义与 `GET /api/entries` 的 `types` **完全相同**" +
+                "（枚举名、可重复传参、大小写不敏感、未知取值 400 并在 `errors.types` 给出字段级错误）；" +
+                "记账页传的是**本页那一种类型**（收入页只数收入），改账弹窗传**被改这一笔的类型**。省略即不限类型。" +
+                "时间窗为**服务器本地今天往前 29 天 ~ 今天**（共 30 天），按服务器本地时区换算为 UTC 的" +
+                "半开区间 `[起始日 00:00, 次日 00:00)`。" +
+                "返回一个裸数组 `{ categoryId, usageCount }`，**只含笔数大于 0 的分类**，" +
+                "按 `usageCount` 降序、`categoryId` 升序排列（同一份数据两次请求的次序一致）。" +
                 "失败约定与 `GET /api/entries` 一致：未带账套 400、未登录 401、无权访问账套 403。");
 
         group.MapGet("/category-totals", async (
@@ -1276,6 +1349,23 @@ public sealed record EntryCounterpartyUsageDto(int AccountId, int UsageCount)
     /// <returns>对外 DTO。</returns>
     public static EntryCounterpartyUsageDto From(CounterpartyUsageCount item) =>
         new(item.AccountId, item.UsageCount);
+}
+
+/// <summary>某个分类被用到的笔数（对外暴露）。</summary>
+/// <param name="CategoryId">分类主键（交易头上实际挂着的分类）。</param>
+/// <param name="UsageCount">最近 30 天内该分类在指定交易类型下出现的交易笔数。</param>
+/// <remarks>
+/// 不带分类名：调用方（记账表单与改账弹窗）手上就有完整候选，名称由候选提供；
+/// 多带一份名称就是同一事实的第二个来源。不带时间窗字段：窗口是端点的固定口径（最近 30 天），
+/// 调用方不需要、也不应该据此自行再筛一次。
+/// </remarks>
+public sealed record EntryCategoryUsageDto(int CategoryId, int UsageCount)
+{
+    /// <summary>由服务层的统计结果构造 DTO。</summary>
+    /// <param name="item">服务层给出的「分类 → 笔数」。</param>
+    /// <returns>对外 DTO。</returns>
+    public static EntryCategoryUsageDto From(CategoryUsageCount item) =>
+        new(item.CategoryId, item.UsageCount);
 }
 
 /// <summary>收入与支出的分类合计（对外暴露）。</summary>

@@ -20,6 +20,7 @@
  *   其余字段清空（见 `resetFieldsAfterSubmit`）。
  * - **分类**：可留空（即「未分类」），也可输入一个不存在的名字——后端会在当前账套内自动创建它。
  *   它与币种无关（换币种不清空），也不区分收入/支出/转账，故不参与上面那套联动。
+ *   候选按**本页记账类型近 30 天的使用笔数**倒序（见 `loadCategoryUsage`）。
  *   它排在主账户之后：选定分类会收窄对手方候选的排序范围（见下一条）。
  * - **摘要**：自由文本，但**可以从历史摘要里选一条再改**——候选是本账套内**本页这一种类型**
  *   用过的摘要（去重、按最近使用倒序），由 `SummarySearchSelect` 呈现，选中后仍可继续编辑。
@@ -182,6 +183,22 @@ const counterpartyUsage = ref<ReadonlyMap<number, number>>(new Map())
 let usageRequestSeq = 0
 
 /**
+ * 分类在最近 30 天内的使用频次（分类主键 → 交易笔数）。
+ *
+ * 只是**排序依据**：取不到时保持空 Map，候选按字典原序（主键升序）呈现（见 `loadCategoryUsage`）。
+ * 与对手方的频次不同，这份统计不收窄任何条件——分类候选本身就是统计对象。
+ */
+const categoryUsage = ref<ReadonlyMap<number, number>>(new Map())
+
+/**
+ * 分类使用频次请求的序号。
+ *
+ * 它与对手方频次挂在同一批时机上（进页面、切账套、提交后），而账套切换与提交后的
+ * 重取可能并发；只让**最后一次**请求的结果落地，避免旧账套的计数覆盖新账套的。
+ */
+let categoryUsageRequestSeq = 0
+
+/**
  * 分类：可留空（即「未分类」，后端接受），也可输入一个尚不存在的名字。
  *
  * 与账户同样的两个 ref：从候选中点选时 `id` 有值，手工输入新名字时只有文本有值——
@@ -283,11 +300,26 @@ const counterpartyOptions = computed(() => {
 })
 
 /**
- * 分类候选：当前账套内的**启用**分类（停用的不再供新记账选择）。
+ * 分类候选：当前账套内的**启用**分类（停用的不再供新记账选择），按**近 30 天的使用频次**稳定降序。
  *
  * 不做任何本地过滤——分类没有可见性维度，也不随币种变化，账套内的全量启用分类即是候选全集。
+ * 过滤之后按**本页记账类型**近 30 天的交易笔数降序（见 `loadCategoryUsage`）：经常用的分类排在前面。
+ * 频次取不到时原序不变——排序只是便利，不削弱「这些分类都可选」。
  */
-const categoryOptions = computed(() => categoriesStore.categories)
+const categoryOptions = computed(() => {
+  const candidates = categoriesStore.categories
+  const usage = categoryUsage.value
+  if (usage.size === 0) {
+    return candidates
+  }
+
+  // 按最近 30 天被用到的笔数降序；没出现过的分类以 0 计。
+  // `Array.prototype.sort` 自 ES2019 起保证稳定，故等值项（含全部为 0 的那一组）
+  // 保持后端给出的原序（主键升序），不会因为一次重排而随机跳动。
+  return [...candidates].sort(
+    (left, right) => (usage.get(right.id) ?? 0) - (usage.get(left.id) ?? 0),
+  )
+})
 
 /**
  * 分类字段的提示文案。
@@ -714,6 +746,37 @@ async function loadCounterpartyUsage(): Promise<void> {
 }
 
 /**
+ * 取分类的最近 30 天使用频次（本页记账类型；不按分类收窄）。
+ *
+ * 触发时机：进入本页、切换账套、记账成功之后。分类主键变化**不**触发——统计对象就是分类本身，
+ * 选中哪个分类不改变各分类的计数（与对手方频次按分类收窄的口径不同）。
+ *
+ * **失败静默回落默认次序**：排序只是候选排序的一种便利，不影响这笔账能不能记；
+ * 在表单里为它挂一条错误提示，会让一次可选数据的失败看起来像记账失败。取不到就保持原序，
+ * 用户照常能从完整候选里选到目标分类。
+ *
+ * 请求带序号（{@link categoryUsageRequestSeq}），只有最后一次的结果落地：账套切换与提交后的
+ * 重取可能并发，旧账套的计数不得覆盖新账套的。
+ */
+async function loadCategoryUsage(): Promise<void> {
+  const sequence = ++categoryUsageRequestSeq
+  try {
+    const usage = await entriesStore.loadCategoryUsage(props.mode)
+    if (sequence !== categoryUsageRequestSeq) {
+      return
+    }
+
+    categoryUsage.value = new Map(usage.map((item) => [item.categoryId, item.usageCount]))
+  } catch {
+    if (sequence !== categoryUsageRequestSeq) {
+      return
+    }
+
+    categoryUsage.value = new Map()
+  }
+}
+
+/**
  * 「最近 N 次{@link modeLabel}」面板：取数失败的说明；为空表示没有失败。
  *
  * **刻意与 `errorMessage` 分开**：那块面板是表单之外的只读参考，它取不到数不影响「这笔账能不能记」。
@@ -870,6 +933,8 @@ async function submit(): Promise<void> {
     // 刚记下的这一笔也改变了对手方的使用频次（分类已复位为「未选」，即不限分类），重取一次。
     // 失败静默回落默认序，不影响下一笔记账
     void loadCounterpartyUsage()
+    // 分类频次同理：这一笔用到的分类（含刚被自动创建的）计数变了，候选次序要跟着变
+    void loadCategoryUsage()
     // 转账提示读作「转出 A → 转入 B」：两个账户都是用户自己选的，方向和起止点必须一眼看清；
     // 收支则用「主账户（对手方）」的写法，对手方留空时呈现后端落的系统账本账户
     // 分类回显的是**后端落定的那个分类**（本次手工输入的名字可能是刚被自动创建的），
@@ -921,6 +986,9 @@ watch(
       entriesStore.clearSummaryOptions()
       // 使用频次同理：上一账套的账户计数不是本账套的事实，留着会让候选按别人的使用习惯排序
       counterpartyUsage.value = new Map()
+      // 分类频次同理；同时推进序号，使账套切换前发出、尚未返回的请求不得再落地
+      categoryUsage.value = new Map()
+      categoryUsageRequestSeq += 1
       return
     }
 
@@ -935,6 +1003,8 @@ watch(
     await loadSummaryOptions()
     // 使用频次同理：它只按「账套 + 类型（+ 分类）」聚合，与表单候选的加载成败无关
     await loadCounterpartyUsage()
+    // 分类频次同理：只按「账套 + 类型」聚合
+    await loadCategoryUsage()
   },
 )
 
@@ -951,6 +1021,7 @@ onMounted(async () => {
   await loadRecentSameType()
   await loadSummaryOptions()
   await loadCounterpartyUsage()
+  await loadCategoryUsage()
 })
 </script>
 
@@ -989,7 +1060,8 @@ onMounted(async () => {
 
         <!-- 分类紧跟在主账户之后：它是「这笔账因何而发生」，也是对手方候选排序的收窄条件
              ——选定分类后，来源/目标/转入账户按该分类近 30 天的使用频次排列
-             （见 loadCounterpartyUsage）。摘要紧随分类：两者都是这笔账的描述，排在账户与金额之前 -->
+             （见 loadCounterpartyUsage）。分类自身的候选则按本页记账类型近 30 天的使用笔数
+             倒序（见 loadCategoryUsage）。摘要紧随分类：两者都是这笔账的描述，排在账户与金额之前 -->
         <div class="field field-wide">
           <label class="label" for="record-category">分类（可选）</label>
           <!-- 分类可留空（即「未分类」），也可直接输入一个尚不存在的名字——后端会为它自动创建分类。

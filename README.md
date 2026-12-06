@@ -956,6 +956,17 @@ the latest page and the ordering would be wrong. The form uses the result purely
 key: it never displays the counts, and if the request fails it silently keeps the backend order
 (a sort convenience must not look like a failed posting).
 
+###### Category usage for the record form
+
+| Endpoint | Auth | Description |
+|---|---|---|
+| `GET /api/entries/category-usage?types=` | Bearer | How many **transactions in the last 30 days** used each category, for ordering the category candidates on the record form and the edit dialog. The **account-set-wide** count matches the tag usage counters: categories are a dictionary shared by every member and have no visibility dimension, so the count is **not** narrowed to the current user's visible accounts. Categories live on the transaction header, so one transaction counts once (never the two entry rows); opening balances and uncategorised transactions are excluded. `types` is the same enum-name filter as `GET /api/entries` (repeatable, case-insensitive, an unrecognised value is a 400 on `errors.types`); the record pages pass **their own type** and the edit dialog passes **the edited transaction's type**. The window is **the server-local last 30 days** (today minus 29 days through today), converted to UTC as the half-open `[from 00:00, tomorrow 00:00)`. Returns a bare array of `{ categoryId, usageCount }` containing **only categories with a positive count**, ordered by `usageCount` descending then `categoryId` ascending |
+
+The frontend merges the result into the enabled candidates and sorts stably (ties keep the
+dictionary order); it never displays the counts, and a failed fetch silently keeps the original
+order. The edit dialog filters out inactive categories **before** sorting, so a frequently used
+but deactivated category does not reappear as a candidate.
+
 ###### Updating an entry
 
 | Endpoint | Auth | Description |
@@ -1382,6 +1393,11 @@ usage count** from `GET /api/entries/counterparty-usage`: the page's own transac
 chosen category when there is one (any category otherwise), the account appearing as the
 counterparty. Ties keep the backend order, and a failed fetch silently keeps the default order —
 the ordering never blocks a posting.
+
+**Category candidates** are ordered the same way by `GET /api/entries/category-usage`: the
+page's own transaction type, counting account-set-wide transactions that carry the category.
+The edit dialog uses the edited transaction's type, filters to enabled categories first and then
+sorts. Ties keep the dictionary order, and a failed fetch silently keeps it.
 
 **Candidate types follow the posting type**: income/expense lists **Contact accounts only**, a
 transfer lists **Fund/Liability accounts only**. An income/expense counterparty may be left empty

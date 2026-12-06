@@ -127,6 +127,14 @@ const categoryId = ref<number | null>(null)
 const categoryText = ref('')
 
 /**
+ * 分类在最近 30 天内的使用频次（分类主键 → 交易笔数）。
+ *
+ * 只是**排序依据**：统计口径是**被改这一笔的交易类型**（与摘要候选同一口径——明细页混排三种类型，
+ * 本弹窗这一笔才是唯一口径）。取不到时保持空 Map，候选按字典原序（主键升序）呈现。
+ */
+const categoryUsage = ref<ReadonlyMap<number, number>>(new Map())
+
+/**
  * 已选标签，初值即这笔交易当前挂着的那些。
  *
  * **改账下标签是「覆盖」而不是「追加」**（与备注同一口径）：提交的 `tagIds` + `tagNames`
@@ -285,10 +293,23 @@ const showLegacyCounterpartyHint = computed(() => {
  * 必须有全量在手，把取数一并收窄成 `list(false)` 就判不出来了。
  *
  * 不做其他过滤：分类没有可见性维度，也不随币种变化——停用状态是这里唯一的收窄条件。
+ *
+ * 过滤之后按**被改这一笔的交易类型**近 30 天的使用笔数稳定降序（见 `loadCategoryUsage`，
+ * 与记账表单同一口径）：常用的分类排在前面；没出现过的以 0 计并保持原序。
+ * 已停用的分类不因历史频次高而回到候选——「先过滤、再排序」的次序不可颠倒。
  */
-const categoryOptions = computed(() =>
-  categoriesStore.categories.filter((category) => category.isActive),
-)
+const categoryOptions = computed(() => {
+  const candidates = categoriesStore.categories.filter((category) => category.isActive)
+  const usage = categoryUsage.value
+  if (usage.size === 0) {
+    return candidates
+  }
+
+  // `Array.prototype.sort` 自 ES2019 起稳定，等值项保持后端原序（主键升序）
+  return [...candidates].sort(
+    (left, right) => (usage.get(right.id) ?? 0) - (usage.get(left.id) ?? 0),
+  )
+})
 
 /**
  * 是否要说明「本笔当前的分类已停用」。
@@ -492,6 +513,22 @@ async function loadSummaryOptions(): Promise<void> {
   }
 }
 
+/**
+ * 取分类的最近 30 天使用频次（**被改这一笔的交易类型**）。
+ *
+ * 与摘要候选同一口径：按 `entry.transactionType` 统计，而不是按明细页当前的筛选条件。
+ * **失败静默**：排序只是候选的便利，不影响这笔账能不能改；取不到就按字典原序呈现，
+ * 不写 `errorMessage`（那是「保存失败」的位置）。
+ */
+async function loadCategoryUsage(): Promise<void> {
+  try {
+    const usage = await entriesStore.loadCategoryUsage(props.entry.transactionType)
+    categoryUsage.value = new Map(usage.map((item) => [item.categoryId, item.usageCount]))
+  } catch {
+    categoryUsage.value = new Map()
+  }
+}
+
 async function loadDictionaries(): Promise<boolean> {
   try {
     await Promise.all([categoriesStore.list(true), tagsStore.list(true)])
@@ -654,6 +691,9 @@ onMounted(async () => {
   panelRef.value?.focus()
 
   await loadDictionaries()
+
+  // 分类频次与字典、摘要互不依赖，失败也不挡改账；排序只在候选取回后生效
+  await loadCategoryUsage()
 
   // 摘要候选与三份字典互不依赖，失败也不挡改账，故各自取各自的（同上：与聚焦、字典都无关）
   await loadSummaryOptions()

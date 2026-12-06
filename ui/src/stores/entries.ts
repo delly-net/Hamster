@@ -152,6 +152,18 @@ export interface CounterpartyUsage {
   usageCount: number
 }
 
+/**
+ * 某个分类在最近 30 天内被用到的笔数。
+ *
+ * 由 `GET /api/entries/category-usage` 聚合给出：统计账套内指定交易类型下挂了该分类的交易笔数
+ * （一笔交易只有一个分类，故按交易计数即可）；期初余额不参与。它是**排序依据**而不是要显示的数字，
+ * 记账表单与改账弹窗只拿它给候选排序，界面上不出现「用了多少次」。
+ */
+export interface CategoryUsage {
+  categoryId: number
+  usageCount: number
+}
+
 /** 一条账目明细（一行 = 一个借贷方向）。 */
 export interface Entry {
   id: number
@@ -570,6 +582,28 @@ export const useEntriesStore = defineStore('entries', () => {
     )
   }
 
+  /**
+   * 取「分类使用频次」：最近 30 天内该分类在指定交易类型下出现的**交易笔数**。
+   *
+   * 类型由调用方给出：记账页传本页那一种（收入页只数收入），改账弹窗传被改这一笔的类型。
+   * 统计是**账套级**的（与标签使用次数同一口径），不按当前用户可见账户收窄。
+   *
+   * 本方法**只取数、不落 store 槽位**：这份结果的生命周期与触发时机全在调用方
+   * （切换账套、提交成功都要重取），放一个共享槽位只会让两个调用方互相顶掉。
+   * 聚合是查询形状上的差别（按分类计数），不能用 {@link query} 的一页明细在本地统计——
+   * 那样只能覆盖最近的那一页，排序会失真。
+   *
+   * @param type 统计口径的交易类型。
+   * @returns 按笔数降序的分类计数；没有记录时为空数组。
+   * @throws 未选择账套时后端返回 400；令牌失效或网络异常时抛出 `ApiError`。
+   */
+  async function loadCategoryUsage(type: TransactionType): Promise<CategoryUsage[]> {
+    const search = new URLSearchParams()
+    search.append('types', type)
+
+    return request<CategoryUsage[]>(`${ENTRIES_PATH}/category-usage?${search.toString()}`)
+  }
+
   /** 清空结果（退出登录、账套切换时调用，避免残留上一账套的明细）。 */
   function clear(): void {
     page.value = null
@@ -610,5 +644,6 @@ export const useEntriesStore = defineStore('entries', () => {
     loadSummaries,
     clearSummaryOptions,
     loadCounterpartyUsage,
+    loadCategoryUsage,
   }
 })
